@@ -3753,7 +3753,28 @@ def _deserialize_cached_module(
             )
             for item in mdata["intra_diagnostics"]
         ]
-    except (KeyError, TypeError, ValueError):
+        mod = ModuleInfo(
+            module_name=module_name,
+            file=file_path,
+            rel_posix=rel_posix,
+            source="",
+            lines=(),
+            tree=None,
+            suppressions=suppressions,
+            imports=dict(raw_imports),
+            raw_imports=raw_imports,
+            reexports={str(k): str(v) for k, v in mdata["reexports"].items()},
+            star_imports=[str(x) for x in mdata["star_imports"]],
+            dunder_all=dunder_all,
+            public_names={str(x) for x in mdata["public_names"]},
+            module_var_types={str(k): str(v) for k, v in mdata["module_var_types"].items()},
+            classes=classes,
+            functions=functions,
+            from_cache=True,
+            has_async_lock_usage=bool(mdata.get("has_async_lock_usage", False)),
+            cached_intra_diagnostics=intra_diags,
+        )
+    except (AttributeError, IndexError, KeyError, OverflowError, TypeError, ValueError):
         return None
 
     for cls_qual, cls_info in classes.items():
@@ -3765,24 +3786,4 @@ def _deserialize_cached_module(
             if fn.name == "__call__" and fn.class_qualname is not None:
                 index._higher_order_fn_names.add(fn.class_qualname.rsplit(".", maxsplit=1)[-1])
 
-    return ModuleInfo(
-        module_name=module_name,
-        file=file_path,
-        rel_posix=rel_posix,
-        source="",
-        lines=(),
-        tree=None,
-        suppressions=suppressions,
-        imports=dict(raw_imports),
-        raw_imports=raw_imports,
-        reexports={str(k): str(v) for k, v in mdata["reexports"].items()},
-        star_imports=[str(x) for x in mdata["star_imports"]],
-        dunder_all=dunder_all,
-        public_names={str(x) for x in mdata["public_names"]},
-        module_var_types={str(k): str(v) for k, v in mdata["module_var_types"].items()},
-        classes=classes,
-        functions=functions,
-        from_cache=True,
-        has_async_lock_usage=bool(mdata.get("has_async_lock_usage", False)),
-        cached_intra_diagnostics=intra_diags,
-    )
+    return mod

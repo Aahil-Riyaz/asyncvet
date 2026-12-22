@@ -61,7 +61,7 @@ def load_cached_payload(
         return None
     try:
         data = json.loads(raw_bytes)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None
@@ -102,7 +102,7 @@ def load_cached_payload_with_stat(
         return None, None, False
     try:
         data = json.loads(raw_bytes)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         return None, None, False
     if not isinstance(data, dict):
         return None, None, False

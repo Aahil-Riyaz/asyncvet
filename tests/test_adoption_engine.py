@@ -394,3 +394,40 @@ def test_racy_same_size_same_second_edit_still_invalidates_cache(tmp_path: Path)
     target.write_text(code_bad, encoding="utf-8")
     r2 = analyze_paths([tmp_path], config=cfg, root=tmp_path)
     assert [d.rule_id for d in r2.diagnostics] == ["AV001"]
+
+
+@pytest.mark.parametrize("damage", ["nested", "wrong-imports", "wrong-reexports"])
+@pytest.mark.parametrize("jobs", [1, 2])
+def test_malformed_cache_recovers_without_partial_index(
+    tmp_path: Path, damage: str, jobs: int
+) -> None:
+    src = tmp_path / "app.py"
+    src.write_text("import time\nasync def run():\n    time.sleep(0.1)\n", encoding="utf-8")
+    # Multiple modules exercise the parallel reader as well as serial cache access.
+    for n in range(100):
+        (tmp_path / f"helper_{n}.py").write_text(f"def helper_{n}():\n    return 1\n")
+    cache_dir = tmp_path / ".cache"
+    cfg = AsyncVetConfig(cache_dir=str(cache_dir), use_cache=True)
+    cold = analyze_paths([tmp_path], config=cfg, root=tmp_path, jobs=jobs)
+    assert [d.rule_id for d in cold.diagnostics] == ["AV001"]
+
+    entry = cache_entry_path(cache_dir, "app.py")
+    payload = json.loads(entry.read_text(encoding="utf-8"))
+    if damage == "nested":
+        entry.write_text("[" * 10000 + "0" + "]" * 10000, encoding="utf-8")
+    else:
+        field = "raw_imports" if damage == "wrong-imports" else "reexports"
+        payload["module"][field] = []
+        # A rejected payload must never leave its fabricated function in the index.
+        payload["module"]["functions"][0]["qualname"] = "app.phantom"
+        entry.write_text(json.dumps(payload), encoding="utf-8")
+
+    recovered = analyze_paths([tmp_path], config=cfg, root=tmp_path, jobs=jobs)
+    assert recovered.diagnostics == cold.diagnostics
+    assert recovered._index is not None
+    assert "app.phantom" not in recovered._index.functions
+    assert "app.run" in recovered._index.functions
+    assert recovered._index.cache_misses == 1
+    assert recovered._index.cache_hits == 100
+    repaired = json.loads(entry.read_text(encoding="utf-8"))
+    assert repaired["module"]["raw_imports"] == {"time": "time"}
