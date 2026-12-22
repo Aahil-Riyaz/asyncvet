@@ -559,3 +559,43 @@ async def test_guard_intercepts_non_base_event_loop_create_task_without_double_w
     assert leaked[0].cancelled() or leaked[0].done()
     assert custom_loop.create_task == orig_bound
     assert guard_mod._LOOP_PATCHES == {}
+
+
+async def test_cancellation_during_exit_reaps_lag_watchdog() -> None:
+    """Cancellation in the final sampling sleep must not leave a live watchdog."""
+    original_sleep = time.sleep
+    guard = loop_guard(max_lag_ms=50.0)
+    exiting = asyncio.Event()
+
+    async def worker() -> None:
+        async with guard:
+            exiting.set()
+
+    task = asyncio.create_task(worker())
+    await exiting.wait()
+    watchdog = guard._watchdog_task
+    assert watchdog is not None
+    try:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert guard_mod._PATCH_REFCOUNT == 0
+        assert time.sleep is original_sleep
+        assert watchdog.done()
+        assert watchdog not in guard_mod._WATCHDOG_TASKS
+    finally:
+        # Ensure the failing pre-fix regression cannot leak into other tests.
+        if not watchdog.done():
+            watchdog.cancel()
+            await asyncio.gather(watchdog, return_exceptions=True)
+
+
+async def test_guard_body_exception_reaps_watchdog_before_exit() -> None:
+    guard = loop_guard(max_lag_ms=50.0)
+    with pytest.raises(ValueError, match="original"):
+        async with guard:
+            raise ValueError("original")
+    watchdog = guard._watchdog_task
+    assert watchdog is not None and watchdog.done()
+    assert watchdog not in guard_mod._WATCHDOG_TASKS
+    assert guard_mod._PATCH_REFCOUNT == 0

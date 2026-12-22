@@ -535,8 +535,17 @@ class AsyncLoopGuard:
                     if self.config.mode == "raise":
                         leak_error = TaskLeakError(msg)
         finally:
-            # Always restore stdlib hooks before raising any runtime violation.
+            # Cancellation can interrupt the final sampling sleep before the
+            # normal watchdog shutdown runs. Stop it on every exit path.
+            self._watchdog_stop = True
+            watchdog = self._watchdog_task
+            if watchdog is not None and not watchdog.done():
+                watchdog.cancel()
+            # Restore stdlib hooks before any further await, even if the scope
+            # receives a second cancellation while the watchdog is reaped.
             self._deactivate_sync()
+            if watchdog is not None and not watchdog.done():
+                await asyncio.gather(watchdog, return_exceptions=True)
 
         if lag_error is not None:
             raise lag_error
