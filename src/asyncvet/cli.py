@@ -1398,8 +1398,16 @@ def _cmd_graph(args: argparse.Namespace) -> int:
 def _cmd_trace(args: argparse.Namespace) -> int:
     import tempfile
 
-    if args.threshold_ms <= 0 or args.sample_interval_ms <= 0:
-        print("error: --threshold-ms and --sample-interval-ms must be positive.", file=sys.stderr)
+    if (
+        not math.isfinite(args.threshold_ms)
+        or not math.isfinite(args.sample_interval_ms)
+        or args.threshold_ms <= 0
+        or args.sample_interval_ms <= 0
+    ):
+        print(
+            "error: --threshold-ms and --sample-interval-ms must be finite positive numbers.",
+            file=sys.stderr,
+        )
         return 2
 
     target_tokens = list(args.target_args)

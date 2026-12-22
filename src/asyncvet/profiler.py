@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import sys
 import tempfile
@@ -230,10 +231,14 @@ class EventLoopTracer:
         sample_interval_ms: float = 10.0,
         trace_out: Path | None = None,
     ) -> None:
-        if threshold_ms <= 0:
-            raise ValueError("threshold_ms must be positive.")
-        if sample_interval_ms <= 0:
-            raise ValueError("sample_interval_ms must be positive.")
+        if isinstance(threshold_ms, bool) or not math.isfinite(threshold_ms) or threshold_ms <= 0:
+            raise ValueError("threshold_ms must be a finite positive number.")
+        if (
+            isinstance(sample_interval_ms, bool)
+            or not math.isfinite(sample_interval_ms)
+            or sample_interval_ms <= 0
+        ):
+            raise ValueError("sample_interval_ms must be a finite positive number.")
         self.threshold_ms = float(threshold_ms)
         self.sample_interval_ms = float(sample_interval_ms)
         self.trace_out = trace_out
@@ -347,7 +352,11 @@ class EventLoopTracer:
                             self._episode_frames = frames
 
     def start(self, loop: asyncio.AbstractEventLoop, *, reset: bool = True) -> None:
-        """Attach to *loop* and start sampling."""
+        """Attach to an open *loop*; stop an existing session before restarting."""
+        if self._running:
+            raise RuntimeError("EventLoopTracer is already running; stop it before restarting.")
+        if loop.is_closed():
+            raise RuntimeError("Cannot start EventLoopTracer on a closed event loop.")
         self._loop = loop
         self._loop_thread_id = threading.get_ident()
         now = time.monotonic_ns()

@@ -202,7 +202,7 @@ for diag in report.diagnostics:
 
 Exported directly from `asyncvet`:
 
-- `EventLoopTracer(threshold_ms=50.0, sample_interval_ms=10.0)`: Context / lifecycle recorder capturing event-loop stalls and stack frames.
+- `EventLoopTracer(threshold_ms=50.0, sample_interval_ms=10.0)`: Context / lifecycle recorder capturing event-loop stalls and stack frames. Both timings must be finite positive numbers; call `stop()` before starting another session and use an open event loop.
 - `trace_loop(threshold_ms=50.0, sample_interval_ms=10.0)`: Async context manager yielding an active `EventLoopTracer`.
 - `TraceReport`, `StallEvent`, `HotspotStat`: Immutable report dataclasses (`TraceReport.to_dict()`, `write_trace_json(report, path)`).
 

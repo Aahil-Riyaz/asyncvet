@@ -204,3 +204,59 @@ if __name__ == "__main__":
     assert proc.returncode == 0, proc.stderr
     assert "asyncvet trace summary:" in proc.stdout
     assert "slow_work" in proc.stdout or "main" in proc.stdout
+
+
+@pytest.mark.parametrize("field", ["threshold_ms", "sample_interval_ms"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), True, 0.0])
+def test_tracer_rejects_invalid_timing(field: str, value: float) -> None:
+    kwargs = {"threshold_ms": 50.0, "sample_interval_ms": 10.0}
+    kwargs[field] = value
+    with pytest.raises(ValueError, match=field):
+        EventLoopTracer(**kwargs)
+
+
+@pytest.mark.parametrize("flag", ["--threshold-ms", "--sample-interval-ms"])
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf", "0"])
+def test_trace_cli_rejects_invalid_timing_before_spawning_target(
+    flag: str, value: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from asyncvet.cli import main
+
+    def unexpected_spawn(*args: object, **kwargs: object) -> None:
+        pytest.fail("Invalid timing must not start a target subprocess")
+
+    monkeypatch.setattr(subprocess, "run", unexpected_spawn)
+    assert main(["trace", f"{flag}={value}", "--", "unused.py"]) == 2
+    assert "positive" in capsys.readouterr().err
+
+
+def test_tracer_rejects_overlapping_start_and_preserves_active_session() -> None:
+    tracer = EventLoopTracer()
+    loop = asyncio.new_event_loop()
+    original_thread: threading.Thread | None = None
+    try:
+        tracer.start(loop)
+        original_thread = tracer._thread
+        assert original_thread is not None
+        with pytest.raises(RuntimeError, match="already running"):
+            tracer.start(loop, reset=False)
+        assert tracer._thread is original_thread
+        assert original_thread.is_alive()
+    finally:
+        tracer.stop()
+        if original_thread is not None:
+            original_thread.join(timeout=1.0)
+        loop.close()
+    assert original_thread is not None and not original_thread.is_alive()
+
+
+def test_tracer_rejects_closed_loop_before_starting_sampler() -> None:
+    tracer = EventLoopTracer()
+    loop = asyncio.new_event_loop()
+    loop.close()
+    try:
+        with pytest.raises(RuntimeError, match="closed"):
+            tracer.start(loop)
+        assert tracer._thread is None
+    finally:
+        tracer.stop()
