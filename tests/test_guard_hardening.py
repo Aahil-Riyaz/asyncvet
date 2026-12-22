@@ -599,3 +599,66 @@ async def test_guard_body_exception_reaps_watchdog_before_exit() -> None:
     assert watchdog is not None and watchdog.done()
     assert watchdog not in guard_mod._WATCHDOG_TASKS
     assert guard_mod._PATCH_REFCOUNT == 0
+
+
+@pytest.mark.parametrize("async_context", [False, True])
+async def test_read_only_custom_loop_activation_rolls_back_patches(
+    monkeypatch: pytest.MonkeyPatch, async_context: bool
+) -> None:
+    class ReadOnlyLoop(asyncio.AbstractEventLoop):
+        @property
+        def create_task(self):  # type: ignore[override]
+            return real_loop.create_task
+
+    real_loop = asyncio.get_running_loop()
+    original_sleep = time.sleep
+    original_open = open
+    guard = loop_guard(check_task_leaks=False)
+    monkeypatch.setattr(asyncio, "get_running_loop", ReadOnlyLoop)
+    try:
+        with pytest.raises(AttributeError):
+            if async_context:
+                async with guard:
+                    pytest.fail("read-only loop unexpectedly accepted fallback")
+            else:
+                with guard:
+                    pytest.fail("read-only loop unexpectedly accepted fallback")
+        assert not guard._active
+        assert guard_mod._PATCH_REFCOUNT == 0
+        assert not guard_mod._SAVED_ORIGINALS
+        assert time.sleep is original_sleep
+        assert open is original_open
+    finally:
+        # Avoid leaving globally patched functions installed on pre-fix failure.
+        guard._deactivate_sync()
+
+
+async def test_failed_custom_loop_activation_preserves_existing_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_loop = asyncio.get_running_loop()
+    original_sleep = time.sleep
+
+    class ReadOnlyLoop(asyncio.AbstractEventLoop):
+        @property
+        def create_task(self):  # type: ignore[override]
+            return real_loop.create_task
+
+    async with loop_guard(check_task_leaks=False):
+        outer_sleep = time.sleep
+        assert outer_sleep is not original_sleep
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "get_running_loop", ReadOnlyLoop)
+            inner = loop_guard(check_task_leaks=False)
+            try:
+                with pytest.raises(AttributeError), inner:
+                    pytest.fail("read-only loop unexpectedly accepted fallback")
+                assert not inner._active
+                assert guard_mod._PATCH_REFCOUNT == 1
+                assert time.sleep is outer_sleep
+            finally:
+                inner._deactivate_sync()
+        with pytest.raises(BlockingCallError):
+            time.sleep(0.001)
+    assert guard_mod._PATCH_REFCOUNT == 0
+    assert time.sleep is original_sleep

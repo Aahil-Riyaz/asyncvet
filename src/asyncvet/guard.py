@@ -384,8 +384,15 @@ class AsyncLoopGuard:
         self._active = True
         with _GUARD_LOCK:
             _install_patches()
-        self._install_loop_create_task_fallback()
-        _CURRENT_GUARDS.set((*_CURRENT_GUARDS.get(), self))
+        try:
+            self._install_loop_create_task_fallback()
+            _CURRENT_GUARDS.set((*_CURRENT_GUARDS.get(), self))
+        except BaseException:
+            # A custom event loop may disallow replacing create_task. The
+            # guard has already installed process-wide hooks, so unwind its
+            # reference even when activation fails before __enter__ returns.
+            self._deactivate_sync()
+            raise
 
     def _install_loop_create_task_fallback(self) -> None:
         loop = self._loop
