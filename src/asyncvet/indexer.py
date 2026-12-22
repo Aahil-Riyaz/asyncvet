@@ -11,9 +11,13 @@ from typing import Any
 
 from asyncvet.cache import (
     CACHE_SCHEMA_VERSION,
+    SourceIdentity,
     compute_source_sha256,
     load_cached_payload_with_stat,
     make_cache_config_key,
+    read_source_for_cache,
+    refresh_cached_source_identity,
+    source_identity,
     write_cached_payload,
 )
 from asyncvet.cfg import build_cfg
@@ -154,6 +158,7 @@ class ModuleInfo:
     file_sha256: str = ""
     file_size: int = 0
     file_mtime_ns: int = 0
+    source_identity: SourceIdentity | None = None
     has_async_lock_usage: bool = False
     cached_intra_diagnostics: list[RawIntraDiagnostic] | None = None
 
@@ -2154,6 +2159,7 @@ def index_project(
         override_text = resolved_overrides.get(resolved_file)
         file_size = 0
         file_mtime_ns = 0
+        identity: SourceIdentity | None = None
         use_file_cache = config.use_cache and override_text is None
         file_sha256 = ""
 
@@ -2181,12 +2187,13 @@ def index_project(
 
             raw_bytes = b""
             if use_file_cache:
+                identity = source_identity(file_path, st, now_ns)
                 cached_payload, expected_sha, is_stat_hit = load_cached_payload_with_stat(
                     cache_root,
                     rel_posix,
                     config_key,
-                    file_size=file_size,
-                    file_mtime_ns=file_mtime_ns,
+                    file_path=file_path,
+                    identity=identity,
                     now_ns=now_ns,
                 )
                 if cached_payload is not None and is_stat_hit and expected_sha is not None:
@@ -2203,7 +2210,7 @@ def index_project(
                         continue
 
                 try:
-                    raw_bytes = file_path.read_bytes()
+                    raw_bytes, identity = read_source_for_cache(file_path, identity, now_ns)
                 except OSError as exc:
                     index.parse_errors.append((file_path, f"Unable to read source: {exc}"))
                     continue
@@ -2214,6 +2221,9 @@ def index_project(
                         cached_payload, file_path, rel_posix, module_name, index
                     )
                     if cached_mod is not None:
+                        refresh_cached_source_identity(
+                            cache_root, rel_posix, cached_payload, identity
+                        )
                         cached_mod.file_sha256 = file_sha256
                         cached_mod.file_size = file_size
                         cached_mod.file_mtime_ns = file_mtime_ns
@@ -2253,6 +2263,7 @@ def index_project(
             file_sha256=file_sha256,
             file_size=file_size,
             file_mtime_ns=file_mtime_ns,
+            source_identity=identity,
         )
         _collect_module_symbols(mod, index)
         mod.raw_imports = dict(mod.imports)
@@ -3545,8 +3556,7 @@ def _serialize_cached_module(mod: ModuleInfo, config_key: str) -> dict[str, Any]
         "schema_version": CACHE_SCHEMA_VERSION,
         "rel_posix": mod.rel_posix,
         "file_sha256": mod.file_sha256,
-        "file_size": mod.file_size,
-        "file_mtime_ns": mod.file_mtime_ns,
+        "source_identity": list(mod.source_identity) if mod.source_identity is not None else None,
         "config_key": config_key,
         "module": {
             "raw_imports": mod.raw_imports,

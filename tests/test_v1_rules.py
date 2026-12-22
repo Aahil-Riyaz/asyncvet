@@ -85,7 +85,7 @@ def test_v1_rule_metadata_and_registry() -> None:
 
 
 def test_cache_schema_bumped_for_v1() -> None:
-    assert CACHE_SCHEMA_VERSION == "2.10"
+    assert CACHE_SCHEMA_VERSION == "2.11"
 
 
 def test_v1_lazy_hints_and_module_scan(tmp_path: Path) -> None:

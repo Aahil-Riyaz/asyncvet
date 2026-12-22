@@ -143,6 +143,8 @@ asyncvet explain AV002 --json
 ```
 
 Watch mode reads its configuration at startup and reuses the normal incremental cache.
+On Windows, cache lookup reads and hashes source files to verify their contents before
+reusing cached analysis. On POSIX, stable file identity can skip that read.
 It emits a separate report in the selected format for each scan (or replaces the file
 specified by `--output`). Restart to apply configuration changes. Diagnostics do not stop
 the loop; Ctrl+C exits with code 0. Watch mode cannot be combined with `--fix` or

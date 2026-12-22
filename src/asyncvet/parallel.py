@@ -12,9 +12,13 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from asyncvet.cache import (
+    SourceIdentity,
     compute_source_sha256,
     load_cached_payload_with_stat,
     make_cache_config_key,
+    read_source_for_cache,
+    refresh_cached_source_identity,
+    source_identity,
 )
 from asyncvet.cfg import ControlFlowGraph, build_cfg
 from asyncvet.concurrency_rules import collect_v060_raw_diagnostics, has_v060_rule_hints
@@ -357,6 +361,7 @@ def _index_file_chunk(
         file_path = Path(file_path_str)
         file_size = 0
         file_mtime_ns = 0
+        identity: SourceIdentity | None = None
         persisted_sha = ""
         use_file_cache = use_cache and override_text is None
 
@@ -392,12 +397,13 @@ def _index_file_chunk(
                 continue
 
             if use_file_cache:
+                identity = source_identity(file_path, st, now_ns)
                 cached_payload, expected_sha, is_stat_hit = load_cached_payload_with_stat(
                     cache_root,
                     rel_posix,
                     config_key,
-                    file_size=file_size,
-                    file_mtime_ns=file_mtime_ns,
+                    file_path=file_path,
+                    identity=identity,
                     now_ns=now_ns,
                 )
                 if (
@@ -421,7 +427,7 @@ def _index_file_chunk(
                     continue
 
                 try:
-                    raw_bytes = file_path.read_bytes()
+                    raw_bytes, identity = read_source_for_cache(file_path, identity, now_ns)
                 except OSError as exc:
                     results.append(
                         {
@@ -439,6 +445,7 @@ def _index_file_chunk(
                     and expected_sha == source_sha
                     and _is_valid_cached_payload(cached_payload, file_path, rel_posix, module_name)
                 ):
+                    refresh_cached_source_identity(cache_root, rel_posix, cached_payload, identity)
                     results.append(
                         {
                             "kind": "cache_hit",
@@ -550,6 +557,7 @@ def _index_file_chunk(
                 "file_sha256": persisted_sha,
                 "file_size": file_size,
                 "file_mtime_ns": file_mtime_ns,
+                "source_identity": identity,
                 "imports": dict(mod.imports),
                 "raw_imports": dict(mod.raw_imports),
                 "reexports": dict(mod.reexports),
@@ -864,7 +872,11 @@ def _collect_bodies_chunk(
             if override_text is not None:
                 source = override_text
             else:
-                source = file_path.read_bytes().decode("utf-8")
+                raw_bytes = file_path.read_bytes()
+                if compute_source_sha256(raw_bytes) != source_sha:
+                    # Stage 1 summaries and Stage 2 diagnostics must describe the same bytes.
+                    raise RuntimeError(f"Source changed during indexing: {rel_posix}")
+                source = raw_bytes.decode("utf-8")
             tree = ast.parse(source, filename=file_path_str)
             suppressions = parse_inline_suppressions(source)
 
@@ -879,6 +891,7 @@ def _collect_bodies_chunk(
             file_sha256=str(spec["file_sha256"]),
             file_size=int(spec["file_size"]),
             file_mtime_ns=int(spec["file_mtime_ns"]),
+            source_identity=spec.get("source_identity"),
         )
         sym_probe = ProjectIndex(root=local_index.root)
         _collect_module_symbols(mod, sym_probe)
@@ -1309,6 +1322,7 @@ def index_project_parallel(
                     file_sha256=str(item["file_sha256"]),
                     file_size=int(item["file_size"]),
                     file_mtime_ns=int(item["file_mtime_ns"]),
+                    source_identity=item["source_identity"],
                 )
 
                 for cdata in item["classes"]:
@@ -1381,6 +1395,7 @@ def index_project_parallel(
                         "file_sha256": mod.file_sha256,
                         "file_size": mod.file_size,
                         "file_mtime_ns": mod.file_mtime_ns,
+                        "source_identity": mod.source_identity,
                         "override_text": override_by_mod.get(mod.module_name),
                         "resolved_imports": dict(mod.imports),
                         "reexports": dict(mod.reexports),
@@ -1429,6 +1444,7 @@ def index_project_parallel(
                         deserialized.file_sha256 = prev_mod.file_sha256
                         deserialized.file_size = prev_mod.file_size
                         deserialized.file_mtime_ns = prev_mod.file_mtime_ns
+                        deserialized.source_identity = prev_mod.source_identity
 
                         overload_stubs = {str(q) for q in mod_result.get("overload_stubs", ())}
                         if overload_stubs:

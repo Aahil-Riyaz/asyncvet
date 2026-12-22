@@ -12,6 +12,7 @@ import pytest
 
 from asyncvet import parallel
 from asyncvet.analyzer import analyze_index
+from asyncvet.cache import compute_source_sha256
 from asyncvet.config import AsyncVetConfig
 from asyncvet.indexer import (
     ProjectIndex,
@@ -852,7 +853,7 @@ def test_worker_cache_eviction_and_stage2_miss_fallback(
                 "module_name": "sample",
                 "file_path": str(sample),
                 "rel_posix": "sample.py",
-                "source_sha": "miss-sha",
+                "source_sha": compute_source_sha256(sample.read_bytes()),
                 "file_sha256": "",
                 "file_size": 0,
                 "file_mtime_ns": 0,
