@@ -171,3 +171,31 @@ def test_baseline_cli_create_status_stale_gate_and_pyproject(
         main(["check", str(tmp_path), "--baseline", str(baseline_file), "--fail-on-stale-baseline"])
         == 1
     )
+
+
+def test_status_new_identical_violation_has_distinct_fingerprint(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from asyncvet.cli import main
+
+    app = tmp_path / "app.py"
+    original = "import time\n\nasync def worker():\n    time.sleep(0.5)\n"
+    app.write_text(original, encoding="utf-8")
+    baseline_path = tmp_path / ".asyncvet-baseline.json"
+    monkeypatch.chdir(tmp_path)
+    assert main(["baseline", "create", ".", "--output", str(baseline_path)]) == 0
+    baseline_fps = load_baseline(baseline_path)
+    capsys.readouterr()
+
+    app.write_text(original + "    time.sleep(0.5)\n", encoding="utf-8")
+    assert main(["baseline", "status", ".", "--baseline", str(baseline_path), "--json"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["remaining_count"] == 1
+    assert status["new_count"] == 1
+    new_fp = status["new"][0]["fingerprint"]
+    assert new_fp not in baseline_fps
+
+    # Its reported fingerprint must agree with a baseline generated from all live violations.
+    updated = tmp_path / "updated.json"
+    assert main(["baseline", "create", ".", "--output", str(updated)]) == 0
+    assert load_baseline(updated) == baseline_fps | {new_fp}

@@ -67,6 +67,7 @@ class BaselineStatusReport:
     remaining_entries: tuple[BaselineEntry, ...]
     new_diagnostics: tuple[Diagnostic, ...]
     resolved_entries: tuple[BaselineEntry, ...]
+    new_fingerprints: tuple[str, ...] = ()
 
     @property
     def remaining_count(self) -> int:
@@ -85,7 +86,11 @@ class BaselineStatusReport:
 
     def to_dict(self, *, root: Path | None = None) -> dict[str, Any]:
         """Serialize baseline status to a JSON-compatible dictionary."""
-        new_fps = assign_resilient_fingerprints(self.new_diagnostics, root=root)
+        # Use occurrence numbers assigned against the complete live diagnostic set.
+        # Renumbering only unmatched diagnostics can collide with existing baseline entries.
+        new_fps = self.new_fingerprints or tuple(
+            assign_resilient_fingerprints(self.new_diagnostics, root=root)
+        )
         return {
             "schema_version": "1.0",
             "tool_version": __version__,
@@ -433,6 +438,7 @@ def compute_baseline_status(
     entry_fps = {entry.fingerprint for entry in entries}
     candidates = _candidate_fingerprints_for(diagnostics, root=root)
     new_diags: list[Diagnostic] = []
+    new_fps: list[str] = []
     matched_fps: set[str] = set()
     for idx, diag in enumerate(diagnostics):
         matched_fp = next((fp for fp in candidates[idx] if fp in entry_fps), None)
@@ -440,6 +446,7 @@ def compute_baseline_status(
             matched_fps.add(matched_fp)
         else:
             new_diags.append(diag)
+            new_fps.append(candidates[idx][0])
 
     remaining_entries = tuple(e for e in entries if e.fingerprint in matched_fps)
     resolved_entries = tuple(e for e in entries if e.fingerprint not in matched_fps)
@@ -448,6 +455,7 @@ def compute_baseline_status(
         remaining_entries=remaining_entries,
         new_diagnostics=tuple(new_diags),
         resolved_entries=resolved_entries,
+        new_fingerprints=tuple(new_fps),
     )
 
 
