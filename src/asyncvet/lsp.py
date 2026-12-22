@@ -181,7 +181,7 @@ def read_lsp_message(stream: BinaryIO) -> dict[str, Any] | None:
     try:
         text = bytes(body).decode("utf-8")
         payload = json.loads(text)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise LspParseError(f"Invalid JSON-RPC payload: {exc}") from exc
 
     if not isinstance(payload, dict):

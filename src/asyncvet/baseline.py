@@ -344,7 +344,7 @@ def load_baseline_entries(path: Path) -> tuple[BaselineEntry, ...]:
 
     try:
         data = json.loads(raw_text)
-    except json.JSONDecodeError as exc:
+    except (ValueError, RecursionError) as exc:
         raise BaselineError(f"Invalid JSON in baseline file {path}: {exc}") from exc
 
     if not isinstance(data, dict):

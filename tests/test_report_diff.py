@@ -803,3 +803,17 @@ class TestErrorHandlingAndValidation:
         assert not hasattr(diff, "__dict__")
         assert not hasattr(diff.rule_deltas[0], "__dict__")
         assert not hasattr(diff.severity_deltas[0], "__dict__")
+
+
+@pytest.mark.parametrize(
+    "payload", ["[" * 10000 + "0" + "]" * 10000, "1" * 10000], ids=["nested", "integer"]
+)
+def test_compare_decoder_failure_is_a_user_facing_error(tmp_path: Path, payload: str) -> None:
+    from asyncvet.cli import main
+
+    bad = tmp_path / "bad.json"
+    bad.write_text(payload, encoding="utf-8")
+    clean = _write_report(tmp_path / "clean.json", [])
+    with pytest.raises(CompareError):
+        load_json_report(bad)
+    assert main(["compare", str(clean), str(bad)]) == 2

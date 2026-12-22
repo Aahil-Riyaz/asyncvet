@@ -199,3 +199,16 @@ def test_status_new_identical_violation_has_distinct_fingerprint(
     updated = tmp_path / "updated.json"
     assert main(["baseline", "create", ".", "--output", str(updated)]) == 0
     assert load_baseline(updated) == baseline_fps | {new_fp}
+
+
+@pytest.mark.parametrize(
+    "payload", ["[" * 10000 + "0" + "]" * 10000, "1" * 10000], ids=["nested", "integer"]
+)
+def test_baseline_decoder_failure_is_a_user_facing_error(tmp_path: Path, payload: str) -> None:
+    from asyncvet.cli import main
+
+    bad = tmp_path / "bad.json"
+    bad.write_text(payload, encoding="utf-8")
+    with pytest.raises(BaselineError):
+        load_baseline(bad)
+    assert main(["check", str(tmp_path), "--baseline", str(bad)]) == 2

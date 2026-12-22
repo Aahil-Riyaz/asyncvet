@@ -279,7 +279,7 @@ def load_json_report(path: Path) -> tuple[ReportDiagnostic, ...]:
 
     try:
         data = json.loads(raw_text)
-    except (json.JSONDecodeError, ValueError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise CompareError(f"Invalid JSON in report {path}: {exc}") from exc
 
     if not isinstance(data, dict):

@@ -1202,3 +1202,30 @@ def test_lsp_code_action_quickfixes_insert_merge_and_bounds(tmp_path: Path) -> N
 
     # 3. Outside workspace returns empty list
     assert responses[4]["result"] == []
+
+
+@pytest.mark.parametrize(
+    "body", [b"[" * 10000 + b"0" + b"]" * 10000, b"1" * 10000], ids=["nested", "integer"]
+)
+def test_lsp_decoder_failure_does_not_consume_next_message(body: bytes) -> None:
+    from asyncvet.lsp import AsyncVetLspServer, LspParseError, read_lsp_message
+
+    next_message = {"jsonrpc": "2.0", "id": 42, "method": "shutdown"}
+    framed = f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body
+    stream = io.BytesIO(framed + _encode_lsp(next_message))
+    with pytest.raises(LspParseError):
+        read_lsp_message(stream)
+    assert read_lsp_message(stream) == next_message
+
+    shutdown = _encode_lsp(next_message)
+    exit_msg = _encode_lsp({"jsonrpc": "2.0", "method": "exit"})
+    output = io.BytesIO()
+    server = AsyncVetLspServer(
+        in_stream=io.BytesIO(framed + shutdown + exit_msg), out_stream=output
+    )
+    assert server.serve() == 0
+    output.seek(0)
+    error = read_lsp_message(output)
+    assert error is not None and error["error"]["code"] == -32700
+    response = read_lsp_message(output)
+    assert response is not None and response["id"] == 42 and response["result"] is None
