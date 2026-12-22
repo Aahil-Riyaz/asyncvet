@@ -5,12 +5,15 @@ from __future__ import annotations
 import ast
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import time
 from io import BytesIO
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from asyncvet.cfg import all_paths_terminate, build_cfg, reachable_blocks, solve_forward_dataflow
 from asyncvet.lsp import (
@@ -153,7 +156,13 @@ def test_profiler_sequential_runs_monotonic_offsets_and_idempotent_stop() -> Non
     assert r2.stalls[-1].start_offset_ms >= r1.stalls[0].duration_ms + 30.0
 
 
-def test_trace_runner_preserves_exit_code_argv_syspath_unicode_and_errors(tmp_path: Path) -> None:
+def test_trace_runner_preserves_exit_code_argv_syspath_unicode_and_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Simulate a non-UTF-8 host code page. The captured child streams must
+    # explicitly use the same encoding as subprocess' strict decoder.
+    monkeypatch.setenv("PYTHONIOENCODING", "cp1252")
+    child_env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
     space_dir = tmp_path / "my dir café"
     space_dir.mkdir(parents=True)
     helper = space_dir / "local_mod_xyz.py"
@@ -193,6 +202,7 @@ def test_trace_runner_preserves_exit_code_argv_syspath_unicode_and_errors(tmp_pa
         capture_output=True,
         text=True,
         encoding="utf-8",
+        env=child_env,
         check=False,
     )
     assert proc.returncode == 7, proc.stderr
@@ -231,9 +241,13 @@ def test_trace_runner_preserves_exit_code_argv_syspath_unicode_and_errors(tmp_pa
         capture_output=True,
         text=True,
         encoding="utf-8",
+        env=child_env,
         check=False,
     )
     assert proc_boom.returncode != 0
+    assert "my dir café" in proc_boom.stderr
+    assert "RuntimeError: kaboom" in proc_boom.stderr
+    assert "stalls" in json.loads(proc_boom.stdout)
     assert boom_trace.is_file()
     boom_data = json.loads(boom_trace.read_text(encoding="utf-8"))
     assert "traceEvents" in boom_data
