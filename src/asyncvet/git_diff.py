@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import contextlib
 import re
 import shutil
@@ -90,6 +91,27 @@ def _normalize_rel_posix(raw_path: str, *, strip_prefix: str | None = None) -> s
     return path
 
 
+def _parse_git_path(raw_path: str, *, strip_prefix: str | None = None) -> str:
+    """Decode Git's C-quoted header paths, including octal UTF-8 bytes."""
+    path = raw_path.strip()
+    if len(path) >= 2 and path[0] == '"' and path[-1] == '"':
+        encoded = path[1:-1].encode("utf-8", errors="surrogateescape")
+        # Git uses C escapes and three-digit octal byte escapes, rather than
+        # Python's unicode_escape (which would corrupt literal UTF-8 bytes).
+        # Decode only recognized Git escape sequences; malformed input remains
+        # literal instead of raising while parsing a diff.
+        escaped = re.sub(
+            rb'\\(?:[0-3][0-7]{2}|[abfnrtv"\\])',
+            lambda match: codecs.escape_decode(match.group())[0],
+            encoded,
+        )
+        decoded = escaped.decode("utf-8", errors="surrogateescape")
+        if strip_prefix and decoded.startswith(strip_prefix):
+            decoded = decoded[len(strip_prefix) :]
+        return decoded
+    return _normalize_rel_posix(path, strip_prefix=strip_prefix)
+
+
 def parse_unified_diff(diff_text: str) -> dict[str, set[int]]:
     """Parse ``git diff -U0`` output into repo-relative POSIX paths and changed lines.
 
@@ -102,7 +124,8 @@ def parse_unified_diff(diff_text: str) -> dict[str, set[int]]:
     remaining_old = 0
     remaining_new = 0
 
-    for line in diff_text.splitlines():
+    for raw_line in diff_text.split("\n"):
+        line = raw_line.removesuffix("\r")
         if remaining_old > 0 or remaining_new > 0:
             if line.startswith("-"):
                 remaining_old = max(0, remaining_old - 1)
@@ -125,7 +148,7 @@ def parse_unified_diff(diff_text: str) -> dict[str, set[int]]:
             continue
 
         if line.startswith("rename to "):
-            renamed = _normalize_rel_posix(line[len("rename to ") :])
+            renamed = _parse_git_path(line[len("rename to ") :])
             if renamed:
                 current_file = renamed
                 changed.setdefault(current_file, set())
@@ -136,7 +159,7 @@ def parse_unified_diff(diff_text: str) -> dict[str, set[int]]:
             if raw_target.strip() == "/dev/null":
                 current_file = None
             else:
-                normalized = _normalize_rel_posix(raw_target, strip_prefix="b/")
+                normalized = _parse_git_path(raw_target, strip_prefix="b/")
                 if normalized:
                     current_file = normalized
                     changed.setdefault(current_file, set())

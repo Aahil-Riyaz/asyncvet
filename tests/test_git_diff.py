@@ -454,3 +454,33 @@ def test_git_e2e_staged_and_since_head_tilde_1_impact(tmp_path: Path) -> None:
     # Invalid ref raises GitDiffError with actionable context
     with pytest.raises(GitDiffError, match="git diff failed"):
         get_git_changed_lines(repo, since="nonexistent_ref_xyz")
+
+
+def test_parse_unified_diff_decodes_git_c_quoted_paths() -> None:
+    diff = (
+        'diff --git "a/caf\\303\\251.py" "b/caf\\303\\251.py"\n'
+        '--- "a/caf\\303\\251.py"\n'
+        '+++ "b/caf\\303\\251.py"\n'
+        "@@ -1 +1 @@\n-old\n+new\n"
+        'diff --git "a/has\\tspace.py" "b/has\\tspace.py"\n'
+        '--- "a/has\\tspace.py"\n'
+        '+++ "b/has\\tspace.py"\n'
+        "@@ -2 +2 @@\n-old\n+new\n"
+    )
+    assert parse_unified_diff(diff) == {"café.py": {1}, "has\tspace.py": {2}}
+
+
+def test_git_changed_lines_preserves_unicode_line_separator_in_filename(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path)
+    name = "before\u2028after.py"
+    path = repo / name
+    path.write_text("import time\n\nasync def work():\n    return 1\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "initial")
+    path.write_text("import time\n\nasync def work():\n    time.sleep(1)\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    lines = get_git_changed_lines(repo, staged=True)
+    assert lines == {name: {4}}
+    report = analyze_paths([repo], root=repo)
+    selected = filter_diagnostics_by_git_diff(report, lines, scope="lines")
+    assert [(d.rule_id, d.location.line) for d in selected] == [("AV001", 4)]
