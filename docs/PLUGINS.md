@@ -59,6 +59,23 @@ async def handle_request() -> None:
 
 Matching is boundary-aligned (`cand == pattern` or `cand.endswith(f".{pattern}")`), so unrelated names like `my_sync_fetch()` will not match `sync_fetch`.
 
+An import alias stops identifying the SDK when a parameter or a local assignment
+shadows it. A local name belongs to the whole function, even before its first
+assignment. Importing it again or assigning a known alias restores the binding.
+
+```python
+async def fetch(sdk):
+    sdk.sync_fetch()  # unknown receiver
+    from internal_sdk import sync_fetch as call
+    call()  # matches internal_sdk.sync_fetch
+```
+
+A bare rule such as `sync_fetch` matches the first call by name. The qualified
+rule `internal_sdk.sync_fetch` matches only the second. If branches disagree
+about an alias, the receiver is unknown after the branch. Resolution uses the
+bindings visible at the definition of a nested function. It cannot predict
+later changes to a closure or the runtime return type of a factory.
+
 Nested scope boundaries are respected when `async_only = true`:
 
 ```python

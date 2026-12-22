@@ -101,6 +101,7 @@ flowchart LR
 
 ## Explicit Limitations
 
+- **Custom calls**: The AST visitor collects function locals before resolving calls and tracks imports, assignments and simple constructor bindings in source order. It keeps a qualified target only when alternative bindings agree. It does not simulate arbitrary call order or loop iterations. Custom diagnostics are recomputed from the AST on cache hits.
 - **Task Lifetime (`AV005`)**: Static analysis inspects local bindings, mutually exclusive `If`/`Match` branches, loop overwrites, collections, `TaskGroup` managers, and `add_done_callback(discard)` patterns within the enclosing scope; arbitrary cross-module heap aliasing cannot be proven statically.
 - **Dynamic Dispatch & Fan-out**: Unannotated structural interfaces exceeding `MAX_DISPATCH_FANOUT = 8`, metaclasses, and computed `getattr` targets are outside static call-graph guarantees.
 - **No `pickle`/`marshal` or Shell Execution**: Incremental caching uses pure JSON (`cache.py`), and `--changed-since` validates git refs strictly against leading-dash flag injection before invoking `git` without a shell.
