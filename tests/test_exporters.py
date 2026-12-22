@@ -6,6 +6,8 @@ import json
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import pytest
+
 from asyncvet.cli import main
 from asyncvet.exporters import format_gitlab, format_junit, format_rdjson
 from asyncvet.models import AnalysisReport, CallHop, Category, Diagnostic, Location, Severity
@@ -117,3 +119,29 @@ def test_cli_check_supports_junit_and_rdjson_formats(tmp_path: Path) -> None:
     parsed_rd = json.loads(rd_out.read_text(encoding="utf-8"))
     assert len(parsed_rd["diagnostics"]) == 1
     assert parsed_rd["diagnostics"][0]["code"]["value"] == "AV001"
+
+
+@pytest.mark.parametrize("invalid", ["\ufffe\uffff", "\ud800\udfff"])
+def test_junit_export_handles_xml_invalid_unicode(tmp_path: Path, invalid: str) -> None:
+    from dataclasses import replace
+
+    report = _sample_report(tmp_path)
+    original = report.diagnostics[0]
+    valid = "café / 中文 / \U0001f680"
+    diag = replace(
+        original,
+        rule_name=f"{valid}{invalid}",
+        message=f"{valid}{invalid}",
+        suggestion=f"{valid}{invalid}",
+    )
+    output = format_junit(report, (diag,))
+    # XML files must be both UTF-8 writable and accepted by CI's XML parser.
+    root = ET.fromstring(output.encode("utf-8"))  # noqa: S314
+    case = root.find(".//testcase")
+    assert case is not None
+    assert valid in case.attrib["name"]
+    failure = case.find("failure")
+    assert failure is not None
+    assert failure.attrib["message"] == valid
+    assert f"Suggestion: {valid}" in (failure.text or "")
+    assert not any(ch in output for ch in invalid)

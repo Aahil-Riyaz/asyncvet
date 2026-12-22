@@ -9,7 +9,7 @@ from xml.sax.saxutils import escape as _xml_escape
 
 from asyncvet.models import AnalysisReport, Diagnostic, Severity, compute_fingerprint
 
-_INVALID_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_INVALID_XML_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff\ufffe\uffff]")
 _DOC_BASE_URL = "https://github.com/Ammmae0x/asyncvet/blob/main/docs/rules"
 _PROJECT_URL = "https://github.com/Ammmae0x/asyncvet"
 
