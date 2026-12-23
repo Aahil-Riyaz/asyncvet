@@ -67,3 +67,32 @@ def test_invalid_config_raises_config_error(tmp_path: Path) -> None:
     cfg_file.write_text('fail-on = "critical"\n', encoding="utf-8")
     with pytest.raises(ConfigError):
         load_config(tmp_path, cfg_file)
+
+
+def test_rule_filter_reuses_normalized_sets_without_stale_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from asyncvet import config
+
+    original = config.resolve_rule_id
+    calls = 0
+
+    def counted(rule: str) -> str:
+        nonlocal calls
+        calls += 1
+        return original(rule)
+
+    monkeypatch.setattr(config, "resolve_rule_id", counted)
+    cfg = config.AsyncVetConfig(
+        select=("direct-blocking-call", "AV004", "CORP991"),
+        ignore=("nested_event_loop",),
+        per_file_ignores={"generated/*": ("CORP991",)},
+    )
+    for _ in range(50):
+        assert cfg.is_rule_enabled("AV001", "generated/app.py")
+        assert not cfg.is_rule_enabled("CORP991", "generated/app.py")
+    assert calls <= 110
+    cfg.per_file_ignores["generated/*"] = ("AV001",)
+    assert not cfg.is_rule_enabled("AV001", "generated/app.py")
+    assert cfg.is_rule_enabled("CORP991", "generated/app.py")
+    assert not cfg.is_rule_enabled("AV004", "app.py")

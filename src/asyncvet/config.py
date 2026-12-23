@@ -9,6 +9,7 @@ import re
 import tokenize
 import tomllib
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -53,6 +54,12 @@ class ConfigError(ValueError):
     """Raised when configuration loading or validation fails."""
 
 
+@lru_cache(maxsize=256)
+def _normalized_rules(rules: tuple[str, ...]) -> frozenset[str]:
+    """Keep repeated rule normalization bounded and keyed by current values."""
+    return frozenset(resolve_rule_id(rule) for rule in rules)
+
+
 @dataclass(frozen=True, slots=True)
 class AsyncVetConfig:
     """Runtime configuration for static analysis."""
@@ -81,13 +88,13 @@ class AsyncVetConfig:
     def is_rule_enabled(self, rule_id: str, rel_posix_path: str) -> bool:
         """Return True if *rule_id* is active for *rel_posix_path*."""
         rule_upper = resolve_rule_id(rule_id)
-        if self.select and rule_upper not in {resolve_rule_id(r) for r in self.select}:
+        if self.select and rule_upper not in _normalized_rules(tuple(self.select)):
             return False
-        if rule_upper in {resolve_rule_id(r) for r in self.ignore}:
+        if self.ignore and rule_upper in _normalized_rules(tuple(self.ignore)):
             return False
         for pattern, rules in self.per_file_ignores.items():
             if fnmatch.fnmatch(rel_posix_path, pattern) and (
-                "*" in rules or rule_upper in {resolve_rule_id(r) for r in rules}
+                "*" in rules or rule_upper in _normalized_rules(tuple(rules))
             ):
                 return False
         return True
