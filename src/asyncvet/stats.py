@@ -56,34 +56,49 @@ def _format_loc(loc: Location, root: Path) -> str:
     return f"{loc.as_posix_rel(root)}:{loc.line}"
 
 
-def _find_enclosing_sync_function(
-    loc: Location,
-    index: ProjectIndex,
-    root: Path,
-) -> FunctionInfo | None:
-    rel_target = loc.as_posix_rel(root)
-    best: FunctionInfo | None = None
-    best_span = 10**9
+class _SyncFunctionLookup:
+    """Lazily bucket sync functions by file and memoize repeated sink locations."""
 
-    for fn in index.functions.values():
-        if fn.is_async:
-            continue
-        if fn.rel_posix != rel_target and fn.file != loc.file:
-            continue
-        end_line = getattr(fn.node, "end_lineno", None) if fn.node is not None else None
-        if end_line is not None:
-            if fn.line <= loc.line <= end_line:
-                span = end_line - fn.line
-                if span < best_span:
+    def __init__(self, index: ProjectIndex, root: Path) -> None:
+        self._index = index
+        self._root = root
+        self._by_file: dict[str | Path, dict[int, FunctionInfo]] | None = None
+        self._memo: dict[tuple[Path, int], FunctionInfo | None] = {}
+
+    def _build(self) -> dict[str | Path, dict[int, FunctionInfo]]:
+        groups: dict[str | Path, dict[int, FunctionInfo]] = {}
+        for order, fn in enumerate(self._index.functions.values()):
+            if not fn.is_async:
+                groups.setdefault(fn.rel_posix, {})[order] = fn
+                groups.setdefault(fn.file, {})[order] = fn
+        return groups
+
+    def find(self, loc: Location) -> FunctionInfo | None:
+        key = (loc.file, loc.line)
+        if key in self._memo:
+            return self._memo[key]
+        if self._by_file is None:
+            self._by_file = self._build()
+        # Preserve insertion-order tie breaking and both historical file matches.
+        rel_target = loc.as_posix_rel(self._root)
+        candidates = self._by_file.get(rel_target, {}) | self._by_file.get(loc.file, {})
+        best: FunctionInfo | None = None
+        best_span = 10**9
+        for _, fn in sorted(candidates.items()):
+            end_line = getattr(fn.node, "end_lineno", None) if fn.node is not None else None
+            if end_line is not None:
+                if fn.line <= loc.line <= end_line:
+                    span = end_line - fn.line
+                    if span < best_span:
+                        best = fn
+                        best_span = span
+            elif fn.line <= loc.line:
+                distance = loc.line - fn.line
+                if distance < best_span:
                     best = fn
-                    best_span = span
-        elif fn.line <= loc.line:
-            distance = loc.line - fn.line
-            if distance < best_span:
-                best = fn
-                best_span = distance
-
-    return best
+                    best_span = distance
+        self._memo[key] = best
+        return best
 
 
 def _extract_callee_from_expression(expression: str) -> str:
@@ -96,7 +111,7 @@ def _extract_callee_from_expression(expression: str) -> str:
 
 def _extract_sync_helpers(
     diag: Diagnostic,
-    index: ProjectIndex | None,
+    lookup: _SyncFunctionLookup | None,
     root: Path,
 ) -> list[tuple[str, str]]:
     if not diag.call_chain:
@@ -112,8 +127,8 @@ def _extract_sync_helpers(
 
     terminal = diag.call_chain[-1]
     if diag.rule_id == "AV002" and terminal.kind == "blocking":
-        if index is not None:
-            enclosing_fn = _find_enclosing_sync_function(terminal.location, index, root)
+        if lookup is not None:
+            enclosing_fn = lookup.find(terminal.location)
             if enclosing_fn is not None and enclosing_fn.qualname not in seen:
                 seen.add(enclosing_fn.qualname)
                 helpers.append(
@@ -190,6 +205,10 @@ def compute_project_stats(
         else (report._index if isinstance(report._index, ProjectIndex) else None)
     )
 
+    lookup = (
+        _SyncFunctionLookup(resolved_index, report.root) if resolved_index is not None else None
+    )
+
     files_scanned = report.files_scanned
     if files_scanned == 0 and resolved_index is not None:
         files_scanned = resolved_index.files_scanned or len(resolved_index.modules)
@@ -237,7 +256,7 @@ def compute_project_stats(
         if diag.call_chain and (
             diag.rule_id == "AV002" or any(h.kind == "sync" for h in diag.call_chain)
         ):
-            for helper_name, helper_loc in _extract_sync_helpers(diag, resolved_index, report.root):
+            for helper_name, helper_loc in _extract_sync_helpers(diag, lookup, report.root):
                 helper_acc = helper_accs.setdefault(helper_name, _HotspotAccumulator())
                 helper_acc.count += 1
                 helper_acc.rule_ids.add(diag.rule_id)
