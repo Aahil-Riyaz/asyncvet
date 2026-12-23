@@ -243,7 +243,11 @@ def build_audit_report(
         for mod in index.modules.values():
             suppressions += len(mod.suppressions.ignore_all_lines)
             suppressions += sum(len(v) for v in mod.suppressions.asyncvet_rules_by_line.values())
-    async_functions = max(async_functions, len({d.enclosing_qualname for d in report.diagnostics}))
+    else:
+        # Without an index, diagnostic owners are only a fallback estimate.
+        # With an index, sync and module-level diagnostics must not inflate
+        # the actual count of async functions or the score denominator.
+        async_functions = len({d.enclosing_qualname for d in report.diagnostics})
 
     weighted = sum(_weight(d) for d in report.diagnostics)
     denominator = max(1, async_functions)

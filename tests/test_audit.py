@@ -18,6 +18,8 @@ from asyncvet.audit import (
 )
 from asyncvet.cli import main
 from asyncvet.config import AsyncVetConfig
+from asyncvet.models import Severity
+from asyncvet.plugins import CustomRuleSpec
 
 _CLEAN = (
     "import asyncio\n\n"
@@ -63,6 +65,30 @@ def test_clean_codebase_scores_100_grade_a(tmp_path: Path) -> None:
     assert audit.grade == "A"
     assert audit.total_diagnostics == 0
     assert audit.recommendations == ()
+
+
+def test_audit_counts_actual_async_functions_with_sync_custom_diagnostics(tmp_path: Path) -> None:
+    src = tmp_path / "mixed.py"
+    src.write_text(
+        "from internal_sdk import query\n"
+        "def sync_one():\n    query()\n"
+        "def sync_two():\n    query()\n"
+        "async def async_one():\n    return None\n",
+        encoding="utf-8",
+    )
+    rule = CustomRuleSpec(
+        id="CORP001",
+        name="query-rule",
+        severity=Severity.WARNING,
+        message="Review SDK call",
+        calls=("internal_sdk.query",),
+        async_only=False,
+    )
+    audit = build_audit_report([src], root=tmp_path, config=AsyncVetConfig(custom_rules=(rule,)))
+    assert audit.functions_indexed == 3
+    assert audit.total_diagnostics == 2
+    assert audit.async_functions == 1
+    assert audit.score == 40
 
 
 def test_refactor_roi_ranks_exact_sync_helper(tmp_path: Path) -> None:
