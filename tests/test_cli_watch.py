@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from asyncvet import cli
+from asyncvet.config import AsyncVetConfig
 
 
 def test_watch_checks_only_changed_sources(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -107,6 +108,26 @@ def test_watch_reports_when_explicit_file_is_deleted(
     assert cli.main(["check", str(source), "--watch", "--no-cache", "--format", "json"]) == 0
     assert len(reports[0]["diagnostics"]) == 1
     assert reports[1]["diagnostics"] == []
+
+
+def test_watch_detects_same_size_mtime_content_change(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "task.py"
+    original = b"import time\n"
+    replacement = b"import xyzx\n"
+    assert len(original) == len(replacement)
+    source.write_bytes(original)
+    original_stat = source.stat()
+    config = AsyncVetConfig()
+    before = cli._watch_snapshot((source,), config, tmp_path)
+    source.write_bytes(replacement)
+    os.utime(
+        source,
+        ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns),
+    )
+    after = cli._watch_snapshot((source,), config, tmp_path)
+    assert before != after
 
 
 @pytest.mark.parametrize("interval", ["-1", "0", "inf", "nan"])

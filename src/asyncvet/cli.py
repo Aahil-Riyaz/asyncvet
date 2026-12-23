@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import importlib.metadata
 import json
 import math
@@ -948,8 +949,8 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
 def _watch_snapshot(
     targets: tuple[Path, ...], config: AsyncVetConfig, project_root: Path
-) -> dict[Path, tuple[int, int]]:
-    snapshot: dict[Path, tuple[int, int]] = {}
+) -> dict[Path, tuple[int, int, int, int, int, str]]:
+    snapshot: dict[Path, tuple[int, int, int, int, int, str]] = {}
     paths = discover_python_files(tuple(p.resolve() for p in targets), project_root, config)
     for path in paths:
         try:
@@ -957,7 +958,19 @@ def _watch_snapshot(
         except OSError:
             # A file can disappear between discovery and the metadata read.
             continue
-        snapshot[path] = (stat.st_mtime_ns, stat.st_size)
+        ctime_ns = getattr(stat, "st_ctime_ns", 0)
+        try:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            continue
+        snapshot[path] = (
+            stat.st_mtime_ns,
+            stat.st_size,
+            ctime_ns,
+            stat.st_dev,
+            stat.st_ino,
+            digest,
+        )
     return snapshot
 
 
