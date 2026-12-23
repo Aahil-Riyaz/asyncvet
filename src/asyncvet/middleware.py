@@ -100,6 +100,16 @@ class _LagEpisode:
     frames: tuple[str, ...]
 
 
+@dataclass(slots=True)
+class _ActiveRequestState:
+    """Per-request high-water lag tracking immune to heartbeat-ring eviction."""
+
+    start_ns: int
+    peak_lag_ms: float = 0.0
+    peak_top: str = ""
+    peak_frames: tuple[str, ...] = ()
+
+
 def _normalize_header_name(header_name: str) -> bytes | None:
     stripped = header_name.strip().lower()
     if not stripped:
@@ -264,6 +274,8 @@ class AsyncVetASGIMiddleware:
         self._active_stall_top = ""
         self._active_stall_frames: tuple[str, ...] = ()
         self._episodes: deque[_LagEpisode] = deque(maxlen=_MAX_EPISODES)
+        self._req_counter = itertools.count(1)
+        self._in_flight: dict[int, _ActiveRequestState] = {}
 
         self._total_requests = 0
         self._stalled_requests = 0
@@ -396,7 +408,7 @@ class AsyncVetASGIMiddleware:
                 ep_frames = self._active_stall_frames
 
             if ep_lag_ms > 0.0:
-                self._episodes.append(
+                self._record_episode_locked(
                     _LagEpisode(
                         start_ns=min(prev_expected, self._last_beat_ns),
                         end_ns=now,
@@ -447,13 +459,35 @@ class AsyncVetASGIMiddleware:
                             self._active_stall_top = top
                             self._active_stall_frames = frames
 
+    def _record_episode_locked(self, episode: _LagEpisode) -> None:
+        self._episodes.append(episode)
+        for req in self._in_flight.values():
+            if episode.end_ns > req.start_ns and (
+                episode.lag_ms > req.peak_lag_ms
+                or (episode.lag_ms == req.peak_lag_ms and not req.peak_frames and episode.frames)
+            ):
+                req.peak_lag_ms = episode.lag_ms
+                req.peak_top = episode.top_frame
+                req.peak_frames = episode.frames
+
     def _begin_request(self, loop: asyncio.AbstractEventLoop) -> int:
         with self._lock:
             self._active_requests += 1
         self._ensure_monitor_started(loop)
         return time.perf_counter_ns()
 
-    def _release_request(self) -> None:
+    def _register_request(self, loop: asyncio.AbstractEventLoop) -> tuple[int, _ActiveRequestState]:
+        with self._lock:
+            self._active_requests += 1
+            req_id = next(self._req_counter)
+        self._ensure_monitor_started(loop)
+        start_ns = time.perf_counter_ns()
+        state = _ActiveRequestState(start_ns=start_ns)
+        with self._lock:
+            self._in_flight[req_id] = state
+        return req_id, state
+
+    def _release_request(self, req_id: int | None = None) -> None:
         detached: (
             tuple[
                 threading.Thread | None,
@@ -464,6 +498,8 @@ class AsyncVetASGIMiddleware:
             | None
         ) = None
         with self._lock:
+            if req_id is not None:
+                self._in_flight.pop(req_id, None)
             if self._active_requests > 0:
                 self._active_requests -= 1
             if self._active_requests == 0 and not self._lifespan_active and self._running:
@@ -501,12 +537,18 @@ class AsyncVetASGIMiddleware:
         now_ns: int,
         *,
         flush_stall: bool,
+        req_state: _ActiveRequestState | None = None,
     ) -> tuple[float, str, tuple[str, ...], bool]:
         best_lag_ms = 0.0
         best_top = ""
         best_frames: tuple[str, ...] = ()
 
         with self._lock:
+            if req_state is not None:
+                best_lag_ms = req_state.peak_lag_ms
+                best_top = req_state.peak_top
+                best_frames = req_state.peak_frames
+
             for ep in self._episodes:
                 if (
                     ep.end_ns > req_start_ns
@@ -541,7 +583,7 @@ class AsyncVetASGIMiddleware:
                     live_overdue_ms >= self.threshold_ms
                     or self._active_stall_expected_ns == expected_ns
                 ):
-                    self._episodes.append(
+                    self._record_episode_locked(
                         _LagEpisode(
                             start_ns=min(expected_ns, self._last_beat_ns),
                             end_ns=now_ns,
@@ -559,6 +601,18 @@ class AsyncVetASGIMiddleware:
                     if self._loop is not None:
                         self._schedule_soon_locked(self._loop)
 
+            if req_state is not None and (
+                best_lag_ms > req_state.peak_lag_ms
+                or (
+                    best_lag_ms == req_state.peak_lag_ms
+                    and not req_state.peak_frames
+                    and best_frames
+                )
+            ):
+                req_state.peak_lag_ms = best_lag_ms
+                req_state.peak_top = best_top
+                req_state.peak_frames = best_frames
+
         from_watcher = bool(best_frames)
         if best_lag_ms >= self.threshold_ms and not best_frames:
             best_top, best_frames = _capture_fallback_frames()
@@ -575,6 +629,7 @@ class AsyncVetASGIMiddleware:
         header_lag_ms: float,
         header_top: str,
         header_frames: tuple[str, ...],
+        req_state: _ActiveRequestState | None = None,
     ) -> RequestStallReport | None:
         now_ns = time.perf_counter_ns()
         duration_ms = max(0.0, (now_ns - req_start_ns) / 1_000_000.0)
@@ -582,6 +637,7 @@ class AsyncVetASGIMiddleware:
             req_start_ns,
             now_ns,
             flush_stall=True,
+            req_state=req_state,
         )
         if header_lag_ms > lag_ms or (header_lag_ms == lag_ms and not frames and header_frames):
             lag_ms = header_lag_ms
@@ -692,7 +748,8 @@ class AsyncVetASGIMiddleware:
 
         method = str(scope.get("method", "UNKNOWN"))
         loop = asyncio.get_running_loop()
-        req_start_ns = self._begin_request(loop)
+        req_id, req_state = self._register_request(loop)
+        req_start_ns = req_state.start_ns
         status_code: int | None = None
         header_lag_ms = 0.0
         header_top = ""
@@ -710,6 +767,7 @@ class AsyncVetASGIMiddleware:
                     req_start_ns,
                     now_ns,
                     flush_stall=False,
+                    req_state=req_state,
                 )
                 header_lag_ms = lag_ms
                 header_top = top_frame
@@ -735,9 +793,10 @@ class AsyncVetASGIMiddleware:
                     header_lag_ms=header_lag_ms,
                     header_top=header_top,
                     header_frames=header_frames,
+                    req_state=req_state,
                 )
         finally:
-            self._release_request()
+            self._release_request(req_id)
             if report is not None:
                 await self._dispatch_stall(report)
 

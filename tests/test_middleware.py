@@ -705,3 +705,193 @@ async def test_fallback_frames_preserve_in_app_header_frames_over_finalize(
     assert "_capture_loop_frames" not in rep.top_frame
     assert any("slow_without_watcher" in f for f in (rep.top_frame, *rep.frames))
     assert _lingering_middleware_threads() == []
+
+
+@pytest.mark.asyncio
+async def test_early_stall_survives_episode_ring_eviction_and_isolates_concurrent_requests() -> (
+    None
+):
+    from asyncvet.middleware import _MAX_EPISODES, _LagEpisode
+
+    started_early = asyncio.Event()
+    proceed_after_eviction = asyncio.Event()
+    late_done = asyncio.Event()
+    reports: list[RequestStallReport] = []
+
+    async def app(scope: ASGIScope, receive: ASGIReceive, send: ASGISend) -> None:
+        path = scope["path"]
+        if path == "/early":
+            started_early.set()
+            await proceed_after_eviction.wait()
+            await send({"type": "http.response.start", "status": 200, "headers": []})
+            await send({"type": "http.response.body", "body": b"early"})
+            return
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"late"})
+        late_done.set()
+
+    mw = AsyncVetASGIMiddleware(
+        app,
+        threshold_ms=25.0,
+        sample_interval_ms=5.0,
+        on_stall=reports.append,
+        max_recent_stalls=10,
+    )
+
+    early_task = asyncio.create_task(_run_http(mw, path="/early"))
+    await started_early.wait()
+
+    # Inject a significant stall overlapping /early, then start /late and evict the ring.
+    stall_end = time.perf_counter_ns() + 1_000
+    with mw._lock:
+        mw._record_episode_locked(
+            _LagEpisode(
+                start_ns=stall_end - 80_000_000,
+                end_ns=stall_end,
+                lag_ms=82.5,
+                top_frame="early_culprit:42 in hot_fn",
+                frames=("early_culprit:42 in hot_fn",),
+            )
+        )
+
+    # Start /late strictly after the stall ended.
+    late_msgs = await _run_http(mw, path="/late")
+    await late_done.wait()
+    assert float(_headers_map(late_msgs)[b"x-asyncvet-loop-lag-ms"][0].decode("ascii")) < 25.0
+
+    # Flood more than _MAX_EPISODES small heartbeats to evict the 82.5 ms episode from the ring.
+    base_ns = time.perf_counter_ns()
+    with mw._lock:
+        for i in range(_MAX_EPISODES + 50):
+            ts = base_ns + i * 1_000
+            mw._record_episode_locked(
+                _LagEpisode(start_ns=ts, end_ns=ts + 500, lag_ms=1.2, top_frame="", frames=())
+            )
+        assert len(mw._episodes) == _MAX_EPISODES
+        assert all(ep.lag_ms < 25.0 for ep in mw._episodes)
+
+    proceed_after_eviction.set()
+    early_msgs = await early_task
+
+    assert float(
+        _headers_map(early_msgs)[b"x-asyncvet-loop-lag-ms"][0].decode("ascii")
+    ) == pytest.approx(82.5, abs=0.01)
+    assert len(reports) == 1
+    assert reports[0].path == "/early"
+    assert reports[0].lag_ms == pytest.approx(82.5, abs=0.01)
+    assert reports[0].top_frame == "early_culprit:42 in hot_fn"
+    assert reports[0].frames == ("early_culprit:42 in hot_fn",)
+    stats = mw.stats()
+    assert stats.total_requests == 2
+    assert stats.stalled_requests == 1
+    assert stats.max_lag_ms == pytest.approx(82.5, abs=0.01)
+    assert mw._in_flight == {}
+    assert _lingering_middleware_threads() == []
+
+
+@pytest.mark.asyncio
+async def test_streaming_retains_early_header_and_records_higher_late_stall_after_eviction() -> (
+    None
+):
+    from asyncvet.middleware import _MAX_EPISODES, _LagEpisode
+
+    allow_headers = asyncio.Event()
+    headers_sent = asyncio.Event()
+    finish_body = asyncio.Event()
+    reports: list[RequestStallReport] = []
+
+    async def app(scope: ASGIScope, receive: ASGIReceive, send: ASGISend) -> None:
+        await allow_headers.wait()
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        headers_sent.set()
+        await finish_body.wait()
+        await send({"type": "http.response.body", "body": b"done", "more_body": False})
+
+    mw = AsyncVetASGIMiddleware(
+        app,
+        threshold_ms=25.0,
+        sample_interval_ms=5.0,
+        on_stall=reports.append,
+        max_recent_stalls=0,
+    )
+
+    task = asyncio.create_task(_run_http(mw, path="/stream-two-stalls"))
+    # Wait until request is registered, then inject early 55 ms stall + ring flood before headers.
+    for _ in range(50):
+        with mw._lock:
+            if mw._in_flight:
+                break
+        await asyncio.sleep(0.001)
+
+    with mw._lock:
+        ts = time.perf_counter_ns()
+        mw._record_episode_locked(
+            _LagEpisode(
+                start_ns=ts - 55_000_000,
+                end_ns=ts + 1_000,
+                lag_ms=55.0,
+                top_frame="early_fn",
+                frames=("early_fn",),
+            )
+        )
+        for i in range(_MAX_EPISODES + 20):
+            t = ts + 2_000 + i * 1_000
+            mw._record_episode_locked(
+                _LagEpisode(start_ns=t, end_ns=t + 500, lag_ms=1.0, top_frame="", frames=())
+            )
+
+    allow_headers.set()
+    await headers_sent.wait()
+
+    with mw._lock:
+        ts2 = time.perf_counter_ns()
+        mw._record_episode_locked(
+            _LagEpisode(
+                start_ns=ts2 - 95_000_000,
+                end_ns=ts2 + 1_000,
+                lag_ms=95.0,
+                top_frame="late_fn",
+                frames=("late_fn",),
+            )
+        )
+        for i in range(_MAX_EPISODES + 20):
+            t = ts2 + 2_000 + i * 1_000
+            mw._record_episode_locked(
+                _LagEpisode(start_ns=t, end_ns=t + 500, lag_ms=1.0, top_frame="", frames=())
+            )
+
+    finish_body.set()
+    msgs = await task
+
+    assert float(_headers_map(msgs)[b"x-asyncvet-loop-lag-ms"][0].decode("ascii")) == pytest.approx(
+        55.0, abs=0.01
+    )
+    assert len(reports) == 1
+    assert reports[0].lag_ms == pytest.approx(95.0, abs=0.01)
+    assert reports[0].top_frame == "late_fn"
+    assert mw.stats().stalled_requests == 1
+    assert mw.stats().recent_stalls == ()
+    assert mw._in_flight == {}
+    assert _lingering_middleware_threads() == []
+
+
+@pytest.mark.asyncio
+async def test_cancelled_request_cleans_up_in_flight_tracking() -> None:
+    entered = asyncio.Event()
+
+    async def slow_app(scope: ASGIScope, receive: ASGIReceive, send: ASGISend) -> None:
+        entered.set()
+        await asyncio.sleep(5.0)
+
+    mw = AsyncVetASGIMiddleware(slow_app, threshold_ms=25.0, sample_interval_ms=5.0)
+    task = asyncio.create_task(_run_http(mw, path="/cancel"))
+    await entered.wait()
+    assert len(mw._in_flight) == 1
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert mw._in_flight == {}
+    assert mw.stats().total_requests == 1
+    assert _lingering_middleware_threads() == []
