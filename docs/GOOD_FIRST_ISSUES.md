@@ -4,6 +4,22 @@ Every task in this backlog is tracked in [GitHub Issues](https://github.com/Ammm
 
 ---
 
+## Open Contributor Projects
+
+Browse the [live help-wanted backlog](https://github.com/Ammmae0x/asyncvet/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22help%20wanted%22) for current availability. The issue discussions and linked pull requests are the source of truth; check them before claiming work.
+
+These are examples of substantive projects, not necessarily good first issues:
+
+| Issue | Area | Goal |
+| :--- | :--- | :--- |
+| [#65](https://github.com/Ammmae0x/asyncvet/issues/65) | CLI / reporting | Report severity transitions and support stricter comparison gates. |
+| [#54](https://github.com/Ammmae0x/asyncvet/issues/54) | Performance | Size parallel worker pools to available CPU affinity and container budgets. |
+| [#51](https://github.com/Ammmae0x/asyncvet/issues/51) | Editor tooling | Refresh LSP diagnostics when project files or configuration change outside the editor. |
+
+Each issue describes its expected behavior, scope and verification criteria. Pick one area that interests you, discuss your approach in the issue, and keep the pull request focused. For smaller tasks, see the [good-first-issue filter](https://github.com/Ammmae0x/asyncvet/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22) and [contribution guide](../CONTRIBUTING.md#finding-something-to-work-on).
+
+---
+
 ## Recently Completed Wave (`main` / `[Unreleased]`)
 
 All eight previously tracked contributor issues (`#18`, `#19`, `#22`, `#26`, `#27`, `#29`, `#31`, `#32`) have been implemented on `main`:
