@@ -33,7 +33,7 @@ jobs:
       - run: uv sync --group dev
       - name: Expose workspace .venv to PATH
         run: echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "20"
           cache: "npm"
