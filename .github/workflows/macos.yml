@@ -1,0 +1,48 @@
+name: macOS Compatibility
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Hosted macOS runners can queue for hours. Keep both interpreter test
+  # suites, but share one runner allocation and one checkout / uv setup.
+  macos-tests:
+    name: Test Python 3.12 and 3.14 (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        id: uv_setup
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Test Python 3.12
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/asyncvet-py312
+        run: |
+          uv sync --locked --group dev --python 3.12
+          uv run --no-sync pytest -q --durations=10
+      # Retain fail-fast=false behavior: run the other version even if
+      # the first version fails; failures still fail the job.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        id: setup_py314
+        if: ${{ !cancelled() && steps.uv_setup.outcome == 'success' }}
+        with:
+          python-version: "3.14"
+      - name: Test Python 3.14
+        if: ${{ !cancelled() && steps.setup_py314.outcome == 'success' }}
+        env:
+          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/asyncvet-py314
+        run: |
+          uv sync --locked --group dev --python 3.14
+          uv run --no-sync pytest -q --durations=10

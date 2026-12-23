@@ -18,44 +18,42 @@ jobs:
   lint-type-docs:
     name: Lint, Type Check, Dogfood & Docs
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - run: uv sync --group dev
-      - run: uv run ruff check src/ tests/ scripts/ examples/
-      - run: uv run ruff format --check src/ tests/ scripts/ examples/
-      - run: uv run mypy --strict src/asyncvet
-      - run: uv run asyncvet check src/ tests/ scripts/
-      - run: uv run python scripts/verify_docs.py
+      - run: uv sync --locked --group dev
+      - run: uv run --no-sync ruff check src/ tests/ scripts/ examples/
+      - run: uv run --no-sync ruff format --check src/ tests/ scripts/ examples/
+      - run: uv run --no-sync mypy --strict src/asyncvet
+      - run: uv run --no-sync asyncvet check src/ tests/ scripts/
+      - run: uv run --no-sync python scripts/verify_docs.py
 
   test-matrix:
     name: Test Python ${{ matrix.python-version }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
         python-version: ["3.11", "3.12", "3.13", "3.14"]
-        exclude:
-          - os: macos-latest
-            python-version: "3.11"
-          - os: macos-latest
-            python-version: "3.13"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ matrix.python-version }}
-      - run: uv sync --group dev
-      - run: uv run pytest -v
+      - run: uv sync --locked --group dev
+      - run: uv run --no-sync pytest -q --durations=10
 
   build-verify:
     name: Build & Install Verification
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
