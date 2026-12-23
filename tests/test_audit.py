@@ -91,6 +91,146 @@ def test_audit_counts_actual_async_functions_with_sync_custom_diagnostics(tmp_pa
     assert audit.score == 40
 
 
+_QUERY_RULE = CustomRuleSpec(
+    id="CORP001",
+    name="query-rule",
+    severity=Severity.WARNING,
+    message="Review SDK call",
+    calls=("internal_sdk.query",),
+    async_only=False,
+)
+
+
+def _audit_and_stats_suppressions(root: Path, filename: str, code: str) -> tuple[int, int]:
+    from asyncvet.analyzer import analyze_paths
+    from asyncvet.stats import compute_project_stats
+
+    src = root / filename
+    src.write_text(code, encoding="utf-8")
+    config = AsyncVetConfig(custom_rules=(_QUERY_RULE,))
+    report = analyze_paths([src], config=config, root=root)
+    stats = compute_project_stats(report)
+    audit = build_audit_report([src], root=root, config=config, report=report)
+    return audit.suppressions, stats.suppression_count
+
+
+def test_audit_and_stats_count_inline_suppressions_consistently(tmp_path: Path) -> None:
+    code = (
+        "from internal_sdk import query\n"
+        "import time\n"
+        "\n"
+        "async def run():\n"
+        "    query()  # asyncvet: ignore[CORP001]\n"
+        "    time.sleep(0)  # noqa: AV001\n"
+        "    time.sleep(0)  # asyncvet: ignore[AV001]\n"
+    )
+    audit_count, stats_count = _audit_and_stats_suppressions(tmp_path, "specimen.py", code)
+    assert stats_count == 3
+    assert audit_count == stats_count
+
+
+def test_audit_and_stats_agree_on_suppression_matrix(tmp_path: Path) -> None:
+    cases = {
+        "repeated_ids.py": (
+            "import time\nasync def run():\n    time.sleep(0)  # asyncvet: ignore[AV001, av001]\n",
+            1,
+        ),
+        "multiple_rules.py": (
+            "import time\nasync def run():\n    time.sleep(0)  # asyncvet: ignore[AV001, AV002]\n",
+            2,
+        ),
+        "ignore_all_mixed.py": (
+            "import time\n"
+            "async def run():\n"
+            "    time.sleep(0)  # asyncvet: ignore\n"
+            "    time.sleep(0)  # asyncvet: ignore[AV001]\n",
+            2,
+        ),
+        "custom_rule.py": (
+            "from internal_sdk import query\n"
+            "async def run():\n"
+            "    query()  # asyncvet: ignore[CORP001]\n",
+            1,
+        ),
+        "unrelated_noqa.py": (
+            "import time\n"
+            "async def run():\n"
+            "    time.sleep(0)  # noqa: E501\n"
+            "    time.sleep(0)  # noqa\n",
+            0,
+        ),
+        "empty.py": ("import time\nasync def run():\n    time.sleep(0)\n", 0),
+    }
+    for filename, (code, expected) in cases.items():
+        audit_count, stats_count = _audit_and_stats_suppressions(tmp_path, filename, code)
+        assert stats_count == expected, filename
+        assert audit_count == expected, filename
+
+
+def test_audit_and_stats_report_no_suppressions_for_an_empty_project(tmp_path: Path) -> None:
+    from asyncvet.analyzer import analyze_paths
+    from asyncvet.stats import compute_project_stats
+
+    empty = tmp_path / "empty_project"
+    empty.mkdir()
+    report = analyze_paths([empty], root=empty)
+    assert not report.diagnostics
+    assert compute_project_stats(report).suppression_count == 0
+    assert build_audit_report([empty], root=empty, report=report).suppressions == 0
+
+
+def test_audit_and_stats_suppression_counts_match_between_cold_and_warm_cache(
+    tmp_path: Path,
+) -> None:
+    from asyncvet.analyzer import analyze_paths
+    from asyncvet.stats import compute_project_stats
+
+    code = (
+        "from internal_sdk import query\n"
+        "import time\n"
+        "\n"
+        "async def run():\n"
+        "    query()  # asyncvet: ignore[CORP001]\n"
+        "    time.sleep(0)  # noqa: AV001\n"
+        "    time.sleep(0)  # asyncvet: ignore\n"
+    )
+    src = tmp_path / "cached.py"
+    src.write_text(code, encoding="utf-8")
+    config = AsyncVetConfig(
+        custom_rules=(_QUERY_RULE,), use_cache=True, cache_dir=str(tmp_path / ".cache")
+    )
+    cold = analyze_paths([src], config=config, root=tmp_path)
+    warm = analyze_paths([src], config=config, root=tmp_path)
+    assert any(mod.from_cache for mod in warm._index.modules.values())
+    cold_stats = compute_project_stats(cold).suppression_count
+    warm_stats = compute_project_stats(warm).suppression_count
+    cold_audit = build_audit_report([src], root=tmp_path, config=config, report=cold).suppressions
+    warm_audit = build_audit_report([src], root=tmp_path, config=config, report=warm).suppressions
+    assert cold_stats == warm_stats == 3
+    assert cold_audit == warm_audit == cold_stats
+
+
+def test_audit_and_stats_suppression_counts_match_across_reports(tmp_path: Path) -> None:
+    from asyncvet.analyzer import analyze_paths
+    from asyncvet.stats import compute_project_stats
+
+    code = (
+        "from internal_sdk import query\n"
+        "import time\n"
+        "\n"
+        "async def run():\n"
+        "    query()  # asyncvet: ignore[CORP001]\n"
+        "    time.sleep(0)  # noqa: AV001\n"
+    )
+    src = tmp_path / "warm.py"
+    src.write_text(code, encoding="utf-8")
+    config = AsyncVetConfig(custom_rules=(_QUERY_RULE,))
+    first = build_audit_report([src], root=tmp_path, config=config)
+    second = build_audit_report([src], root=tmp_path, config=config)
+    stats = compute_project_stats(analyze_paths([src], config=config, root=tmp_path))
+    assert first.suppressions == second.suppressions == stats.suppression_count == 2
+
+
 def test_refactor_roi_ranks_exact_sync_helper(tmp_path: Path) -> None:
     _multi_hop_project(tmp_path)
     audit = build_audit_report([tmp_path / "app"], root=tmp_path, config=AsyncVetConfig())

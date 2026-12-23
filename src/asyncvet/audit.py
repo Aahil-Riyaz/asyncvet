@@ -14,6 +14,7 @@ from asyncvet.analyzer import analyze_paths
 from asyncvet.config import AsyncVetConfig
 from asyncvet.models import AnalysisReport, Diagnostic, Severity
 from asyncvet.rules import RULE_MAP
+from asyncvet.stats import count_inline_suppressions
 
 _DEADLOCK_RULES = frozenset({"AV013", "AV022", "AV024"})
 _BLOCKING_RULES = frozenset({"AV001", "AV002"})
@@ -240,9 +241,9 @@ def build_audit_report(
     suppressions = 0
     if index is not None:
         async_functions = sum(1 for fn in index.functions.values() if fn.is_async)
-        for mod in index.modules.values():
-            suppressions += len(mod.suppressions.ignore_all_lines)
-            suppressions += sum(len(v) for v in mod.suppressions.asyncvet_rules_by_line.values())
+        # Suppression debt uses the same accounting contract as `stats`, so the
+        # scorecard and the statistics report cannot disagree on the count.
+        suppressions = count_inline_suppressions(index)
     else:
         # Without an index, diagnostic owners are only a fallback estimate.
         # With an index, sync and module-level diagnostics must not inflate

@@ -146,7 +146,24 @@ def _extract_sync_helpers(
     return helpers
 
 
-def _count_index_suppressions(index: ProjectIndex) -> int:
+def count_inline_suppressions(index: ProjectIndex) -> int:
+    """Return the number of active inline suppression directives in *index*.
+
+    This is the single accounting contract shared by `stats` and `audit`:
+
+    * one directive counts once per distinct rule id it names, so a repeated id
+      such as `# asyncvet: ignore[AV001, av001]` counts once and
+      `# asyncvet: ignore[AV001, AV002]` counts twice;
+    * a bare `# asyncvet: ignore` (ignore-all) counts once for its line, and
+      rule-specific directives on that same line are not counted again;
+    * both `# asyncvet: ignore[...]` and `# noqa: AVxxx` directives are debt, and
+      they are merged per line when both appear; a `noqa` code that is not an
+      asyncvet rule id (for example `E501`) is not counted;
+    * custom rule ids (for example `CORP001`) count exactly like built-in ids.
+
+    Counting therefore never depends on whether a directive actually hid a
+    diagnostic; that is the separate used/unused view of the suppression audit.
+    """
     total = 0
     for mod in index.modules.values():
         ignore_all = set(mod.suppressions.ignore_all_lines)
@@ -268,7 +285,7 @@ def compute_project_stats(
     if suppression_count is not None:
         effective_suppressions = max(0, suppression_count)
     elif resolved_index is not None:
-        effective_suppressions = _count_index_suppressions(resolved_index)
+        effective_suppressions = count_inline_suppressions(resolved_index)
     else:
         effective_suppressions = 0
 

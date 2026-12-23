@@ -125,7 +125,9 @@ Computes codebase async health metrics: file count, total/async/sync function co
 
 ### `asyncvet audit [PATHS...] [--format text|json|markdown|html] [--output PATH] [--min-score N] [--top N] [--no-cache] [-j JOBS]`
 
-Computes the async readiness score (`0`–`100`) and grade (`A`–`F`), exact call-graph refactor ROI recommendations (`RefactorRecommendation`), and a module risk ranking (`ModuleRisk`). `--min-score N` exits `1` when the score is below `N`. `--format html` writes a single-file offline scorecard with `html.escape(..., quote=True)` hardening.
+Computes the async readiness score (`0`–`100`) and grade (`A`–`F`), exact call-graph refactor ROI recommendations (`RefactorRecommendation`), and a module risk ranking (`ModuleRisk`). `--min-score N` exits `1` when the score is below `N`. `--format html` writes a single-file offline scorecard with `html.escape(..., quote=True)` hardening. Its `suppressions` field uses the same inline-suppression count as `stats` (see below), so the scorecard and the statistics report always agree.
+
+Both `stats` and `audit` count inline suppressions with one shared contract: a directive counts once per distinct rule ID it names (`ignore[AV001, AV002]` counts two, a repeated `ignore[AV001, av001]` counts one), a bare `# asyncvet: ignore` counts once for its line and absorbs rule-specific directives on that same line, and `# noqa: AVxxx` entries count as suppression debt too while unrelated codes such as `noqa: E501` do not. Custom rule IDs count like built-in ones, and counting is independent of whether a directive actually hid a diagnostic — that used/unused view lives in `asyncvet suppressions`.
 
 ### `asyncvet suppressions [PATHS...] [--json] [--markdown] [--fail-on-unused] [--fail-on-unexplained] [--max-suppressions N]`
 
