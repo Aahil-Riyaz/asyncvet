@@ -260,3 +260,156 @@ def test_tracer_rejects_closed_loop_before_starting_sampler() -> None:
         assert tracer._thread is None
     finally:
         tracer.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interval", [5.0, 80.0, 160.0])
+async def test_trace_loop_healthy_wait_does_not_get_false_stall_at_long_interval(
+    interval: float,
+) -> None:
+    # A real event loop may legitimately wake late due to platform timer
+    # granularity or scheduling. Test all interval/threshold relationships
+    # at a portable threshold; the exact 10ms boundary is tested below.
+    async with trace_loop(threshold_ms=80.0, sample_interval_ms=interval) as tracer:
+        await asyncio.sleep(0.35)
+    assert tracer.report.stalls == ()
+
+
+def _controlled_tracer() -> EventLoopTracer:
+    tracer = EventLoopTracer(threshold_ms=10.0, sample_interval_ms=100.0)
+    tracer._running = True
+    tracer._origin_start_ns = tracer._session_start_ns = tracer._last_hb_ns = 1_000_000_000
+    tracer._next_hb_deadline_ns = 1_005_000_000
+    tracer._last_task_count = 1
+    return tracer
+
+
+def _sample_once(tracer: EventLoopTracer, monkeypatch: pytest.MonkeyPatch, now_ns: int) -> None:
+    ticks = iter((False, True))
+    monkeypatch.setattr(tracer._stop_event, "wait", lambda _timeout: next(ticks))
+    monkeypatch.setattr(time, "monotonic_ns", lambda: now_ns)
+    tracer._sampler_loop()
+
+
+def test_healthy_heartbeat_age_is_not_an_overdue_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    from asyncvet import profiler
+
+    tracer = _controlled_tracer()
+    captures: list[int] = []
+
+    def capture(thread_id: int) -> tuple[str, tuple[str, ...]]:
+        captures.append(thread_id)
+        return "fixture.py:1 in task", ("fixture.py:1 in task",)
+
+    monkeypatch.setattr(profiler, "_capture_loop_frames", capture)
+    # 14ms heartbeat age exceeds the threshold, but only 9ms late.
+    _sample_once(tracer, monkeypatch, 1_014_000_000)
+    assert captures == []
+    assert tracer._episode_hb_ns is None
+    assert tracer.stop().stalls == ()
+
+
+def test_stale_stack_sample_is_not_recorded_after_heartbeat_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from asyncvet import profiler
+
+    tracer = _controlled_tracer()
+
+    def capture(_thread_id: int) -> tuple[str, tuple[str, ...]]:
+        # Model a heartbeat arriving while the sampler is acquiring frames.
+        tracer._last_hb_ns = 1_017_000_000
+        tracer._next_hb_deadline_ns = 1_022_000_000
+        return "fixture.py:1 in stale", ("fixture.py:1 in stale",)
+
+    monkeypatch.setattr(profiler, "_capture_loop_frames", capture)
+    _sample_once(tracer, monkeypatch, 1_017_000_000)
+    assert tracer._episode_hb_ns is None
+    assert tracer.stop().stalls == ()
+
+
+def test_stop_flushes_sampled_deadline_lateness(monkeypatch: pytest.MonkeyPatch) -> None:
+    from asyncvet import profiler
+
+    tracer = _controlled_tracer()
+    frame = "fixture.py:1 in task"
+    monkeypatch.setattr(profiler, "_capture_loop_frames", lambda _thread_id: (frame, (frame,)))
+    _sample_once(tracer, monkeypatch, 1_015_000_000)
+    # Stop at 25ms overdue, not 30ms from the previous heartbeat.
+    monkeypatch.setattr(time, "monotonic_ns", lambda: 1_030_000_000)
+    report = tracer.stop()
+    assert len(report.stalls) == 1
+    stall = report.stalls[0]
+    assert stall.start_offset_ms == 5.0
+    assert stall.duration_ms == 25.0
+    assert stall.top_frame == frame
+    assert stall.task_count == 1
+
+
+def test_completed_heartbeat_flushes_exact_deadline_lateness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from asyncvet import profiler
+
+    tracer = _controlled_tracer()
+    frame = "fixture.py:1 in task"
+    monkeypatch.setattr(profiler, "_capture_loop_frames", lambda _thread_id: (frame, (frame,)))
+    _sample_once(tracer, monkeypatch, 1_020_000_000)
+    tracer._last_hb_ns = 1_023_000_000
+    tracer._next_hb_deadline_ns = 1_028_000_000
+    _sample_once(tracer, monkeypatch, 1_024_000_000)
+    report = tracer.stop()
+    assert len(report.stalls) == 1
+    assert report.stalls[0].start_offset_ms == 5.0
+    assert report.stalls[0].duration_ms == 18.0
+
+
+def test_resumed_trace_duration_excludes_stopped_gap_and_offsets_stay_monotonic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from asyncvet import profiler
+
+    class ManualSamplerThread:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def join(self, timeout: float | None = None) -> None:
+            pass
+
+    monkeypatch.setattr(profiler.threading, "Thread", ManualSamplerThread)
+    clock = [1_000_000_000]
+    monkeypatch.setattr(time, "monotonic_ns", lambda: clock[0])
+    tracer = EventLoopTracer(threshold_ms=10.0, sample_interval_ms=100.0)
+    loop = asyncio.new_event_loop()
+    try:
+        tracer.start(loop)
+        clock[0] += 40_000_000
+        assert tracer.stop().elapsed_ms == 40.0
+
+        clock[0] += 1_000_000_000  # tracer is stopped during this gap
+        tracer.start(loop, reset=False)
+        resumed_start = clock[0]
+        frame = "fixture.py:1 in task"
+        monkeypatch.setattr(profiler, "_capture_loop_frames", lambda _thread_id: (frame, (frame,)))
+        _sample_once(tracer, monkeypatch, resumed_start + 20_000_000)
+        monkeypatch.setattr(time, "monotonic_ns", lambda: resumed_start + 30_000_000)
+        report = tracer.stop()
+        assert report.elapsed_ms == 70.0
+        assert len(report.stalls) == 1
+        # Preserve the established wall-clock/Chrome trace offset contract:
+        # 40ms active first run + 1000ms stopped + 5ms deadline.
+        assert report.stalls[0].start_offset_ms == 1045.0
+        assert report.stalls[0].duration_ms == 25.0
+        # Stopped time is excluded from measured duration and active elapsed_ms.
+    finally:
+        tracer.stop()
+        loop.close()
+
+
+def test_tracer_uses_deadline_cadence_without_changing_reported_interval() -> None:
+    tracer = EventLoopTracer(threshold_ms=10.0, sample_interval_ms=100.0)
+    assert tracer.effective_sample_interval_ms == 5.0
+    assert tracer.report.sample_interval_ms == 100.0

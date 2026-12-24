@@ -158,11 +158,22 @@ def _capture_loop_frames(loop_thread_id: int) -> tuple[str, tuple[str, ...]]:
     for summary in reversed(extracted):
         entry = f"{summary.filename}:{summary.lineno} in {summary.name}"
         formatted.append(entry)
-        if chosen_top is None and summary.name not in {
-            "<module>",
-            "_run_once",
-            "run_until_complete",
-        }:
+        filename = summary.filename.replace("\\", "/").lower()
+        in_asyncio_runtime = (
+            "/asyncio/" in filename
+            or "/selectors.py" in filename
+            or summary.name in {"select", "_run_once", "run_forever", "run_until_complete"}
+        )
+        if (
+            chosen_top is None
+            and not in_asyncio_runtime
+            and summary.name
+            not in {
+                "<module>",
+                "_run_once",
+                "run_until_complete",
+            }
+        ):
             chosen_top = entry
     top = chosen_top or formatted[0]
     return top, tuple(formatted)
@@ -264,6 +275,11 @@ class EventLoopTracer:
         self._session_start_ns = 0
         self._accumulated_elapsed_ms = 0.0
         self._last_hb_ns = 0
+        self._next_hb_deadline_ns = 0
+        self.effective_sample_interval_ms = min(
+            self.sample_interval_ms,
+            max(1.0, self.threshold_ms / 2.0),
+        )
         self._last_task_count = 0
         self._task_count_start = 0
         self._stalls: list[StallEvent] = []
@@ -293,13 +309,17 @@ class EventLoopTracer:
         with self._lock:
             self._last_hb_ns = now
             self._last_task_count = task_count
+            self._next_hb_deadline_ns = now + int(self.effective_sample_interval_ms * 1_000_000)
         self._schedule_next_beat()
 
     def _schedule_next_beat(self) -> None:
         if not self._running or self._loop is None or self._loop.is_closed():
             return
         try:
-            self._beat_handle = self._loop.call_later(self.sample_interval_ms / 1000.0, self._beat)
+            self._beat_handle = self._loop.call_later(
+                self.effective_sample_interval_ms / 1000.0,
+                self._beat,
+            )
         except RuntimeError:
             self._beat_handle = None
 
@@ -325,28 +345,39 @@ class EventLoopTracer:
         self._episode_tasks = 0
 
     def _sampler_loop(self) -> None:
-        interval_s = self.sample_interval_ms / 1000.0
+        interval_s = self.effective_sample_interval_ms / 1000.0
         while not self._stop_event.wait(interval_s):
             now = time.monotonic_ns()
             with self._lock:
                 hb = self._last_hb_ns
+                deadline = self._next_hb_deadline_ns
                 task_count = self._last_task_count
-                if self._episode_hb_ns is not None and hb != self._episode_hb_ns:
+                if (
+                    self._episode_hb_ns is not None
+                    and deadline != self._episode_hb_ns
+                    and hb != self._episode_hb_ns
+                ):
                     self._flush_episode_locked(hb)
 
-            stale_ms = (now - hb) / 1_000_000.0
-            if stale_ms >= self.threshold_ms:
+            overdue_ms = max(0.0, (now - deadline) / 1_000_000.0)
+            if overdue_ms >= self.threshold_ms:
                 top, frames = _capture_loop_frames(self._loop_thread_id)
                 with self._lock:
+                    if (
+                        not self._running
+                        or self._last_hb_ns != hb
+                        or self._next_hb_deadline_ns != deadline
+                    ):
+                        continue
                     if self._episode_hb_ns is None:
-                        self._episode_hb_ns = hb
+                        self._episode_hb_ns = deadline
                         self._episode_top = top
                         self._episode_frames = frames
-                        self._episode_peak_ms = stale_ms
+                        self._episode_peak_ms = overdue_ms
                         self._episode_tasks = task_count
-                    elif self._last_hb_ns == self._episode_hb_ns:
-                        if stale_ms > self._episode_peak_ms:
-                            self._episode_peak_ms = stale_ms
+                    else:
+                        if overdue_ms > self._episode_peak_ms:
+                            self._episode_peak_ms = overdue_ms
                         if self._episode_top == "<unknown>" and frames:
                             self._episode_top = top
                             self._episode_frames = frames
@@ -362,6 +393,7 @@ class EventLoopTracer:
         now = time.monotonic_ns()
         self._session_start_ns = now
         self._last_hb_ns = now
+        self._next_hb_deadline_ns = now + int(self.effective_sample_interval_ms * 1_000_000)
         task_now = self._safe_task_count()
         self._last_task_count = task_now
         if reset or not self._has_started:
