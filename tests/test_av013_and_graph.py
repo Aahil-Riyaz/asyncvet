@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,14 @@ import pytest
 from asyncvet.analyzer import analyze_paths
 from asyncvet.cli import main
 from asyncvet.config import AsyncVetConfig
+from asyncvet.graph import (
+    build_blocking_graph,
+    build_full_graph,
+    render_graph_ascii,
+    render_graph_dot,
+    render_graph_mermaid,
+)
+from asyncvet.indexer import index_project
 from asyncvet.models import AnalysisReport
 
 
@@ -279,6 +288,116 @@ async def sleepy_endpoint() -> None:
         assert not line.strip().endswith(" end")
 
     assert main(["graph", str(tmp_path / "missing_dir")]) == 2
+
+
+def test_graph_edge_budget_keeps_nodes_edges_and_chains_consistent(tmp_path: Path) -> None:
+    source = tmp_path / "chain.py"
+    source.write_text(
+        "import time\n"
+        "def helper() -> None:\n"
+        "    time.sleep(0)\n"
+        "async def endpoint() -> None:\n"
+        "    helper()\n",
+        encoding="utf-8",
+    )
+    index = index_project([source], tmp_path, AsyncVetConfig())
+
+    blocking = build_blocking_graph(index, AsyncVetConfig(), max_edges=1)
+    assert len(blocking.edges) == 1
+    assert blocking.truncated
+    incident_ids = {edge.source for edge in blocking.edges} | {
+        edge.target for edge in blocking.edges
+    }
+    assert all(node.id in incident_ids for node in blocking.nodes)
+    assert blocking.chains == (("chain.endpoint", "chain.helper"),)
+
+    exactly_source = tmp_path / "exact.py"
+    exactly_source.write_text(
+        "def helper() -> None:\n    return None\nasync def endpoint() -> None:\n    helper()\n",
+        encoding="utf-8",
+    )
+    exactly_index = index_project([exactly_source], tmp_path, AsyncVetConfig())
+    exactly_full = build_full_graph(exactly_index, AsyncVetConfig(), max_edges=1)
+    assert len(exactly_full.edges) == 1
+    assert exactly_full.nodes
+    assert not exactly_full.truncated
+
+
+def test_blocking_graph_shared_prefix_preserves_complete_admitted_chains(tmp_path: Path) -> None:
+    source = tmp_path / "shared.py"
+    source.write_text(
+        "import time\n"
+        "def helper() -> None:\n"
+        "    time.sleep(0)\n"
+        "    open('fixture.txt')\n"
+        "async def endpoint() -> None:\n"
+        "    helper()\n",
+        encoding="utf-8",
+    )
+    index = index_project([source], tmp_path, AsyncVetConfig())
+    graph = build_blocking_graph(index, AsyncVetConfig(), max_edges=3)
+    assert len(graph.edges) == 3
+    assert not graph.truncated
+    by_id = {node.id: node.label for node in graph.nodes}
+    admitted = {(by_id[edge.source], by_id[edge.target]) for edge in graph.edges}
+    assert len(graph.chains) == 2
+    assert all(
+        len(chain) == 3 and chain[:2] == ("shared.endpoint", "shared.helper")
+        for chain in graph.chains
+    )
+    assert all((src, dst) in admitted for chain in graph.chains for src, dst in pairwise(chain))
+
+
+def test_blocking_graph_budget_never_adds_orphan_nodes_or_truncates_duplicates(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "budget.py"
+    source.write_text(
+        "import time\n"
+        "async def first() -> None:\n"
+        "    time.sleep(0)\n"
+        "    time.sleep(0)\n"
+        "async def second() -> None:\n"
+        "    time.sleep(0)\n",
+        encoding="utf-8",
+    )
+    index = index_project([source], tmp_path, AsyncVetConfig())
+    graph = build_blocking_graph(index, AsyncVetConfig(), max_edges=1)
+    assert graph.truncated
+    assert len(graph.edges) == 1
+    ids = {edge.source for edge in graph.edges} | {edge.target for edge in graph.edges}
+    assert {node.id for node in graph.nodes} == ids
+
+    source.write_text(
+        "import time\nasync def first() -> None:\n    time.sleep(0)\n    time.sleep(0)\n",
+        encoding="utf-8",
+    )
+    index = index_project([source], tmp_path, AsyncVetConfig())
+    graph = build_blocking_graph(index, AsyncVetConfig(), max_edges=1)
+    assert len(graph.edges) == 1
+    assert not graph.truncated
+    assert len(graph.chains) == 1
+    zero = build_blocking_graph(index, AsyncVetConfig(), max_edges=0)
+    assert zero.truncated and not zero.nodes
+    assert "truncated" in render_graph_ascii(zero).lower()
+
+
+def test_graph_renderers_mark_truncation_consistently() -> None:
+    from asyncvet.graph import CallGraphData, GraphEdge, GraphNode
+
+    graph = CallGraphData(
+        nodes=(GraphNode("n0", "a.run", "async"), GraphNode("n1", "helper", "sync")),
+        edges=(GraphEdge("n0", "n1"),),
+        chains=(("a.run", "helper"),),
+        truncated=True,
+    )
+
+    ascii_out = render_graph_ascii(graph)
+    mermaid_out = render_graph_mermaid(graph)
+    dot_out = render_graph_dot(graph)
+    assert "truncated" in ascii_out.lower()
+    assert "truncated" in mermaid_out.lower()
+    assert "truncated" in dot_out.lower()
 
 
 @pytest.mark.parametrize(
