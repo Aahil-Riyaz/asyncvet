@@ -7,7 +7,8 @@ import importlib.metadata
 import io
 import re
 import tokenize
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
@@ -324,37 +325,68 @@ def _resolve_relative_module(
     return ".".join(prefix)
 
 
-def _resolve_call_targets(
-    raw_dotted: str,
-    imports: Mapping[str, str],
-    var_types: Mapping[str, str],
-    module_name: str,
-) -> tuple[str, ...]:
-    candidates: list[str] = []
-    parts = raw_dotted.split(".")
-    head = parts[0]
+# A name bound to an unknown value must hide any imported name it replaced.
+_Bindings = dict[str, str | None]
 
-    if len(parts) == 1:
-        if head in var_types:
-            candidates.append(var_types[head])
-        elif head in imports:
-            candidates.append(imports[head])
-        else:
-            candidates.append(head)
-            if module_name:
-                candidates.append(f"{module_name}.{head}")
-    else:
-        suffix = ".".join(parts[1:])
-        if head in var_types:
-            candidates.append(f"{var_types[head]}.{suffix}")
-        elif head in imports:
-            candidates.append(f"{imports[head]}.{suffix}")
-        else:
-            candidates.append(raw_dotted)
-            if module_name:
-                candidates.append(f"{module_name}.{raw_dotted}")
 
-    return tuple(dict.fromkeys(candidates))
+def _function_bindings(
+    node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda,
+) -> tuple[set[str], set[str]]:
+    """Find locals before visiting calls. A later store also hides an outer name."""
+    args = node.args
+    local = {arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
+    for arg in (args.vararg, args.kwarg):
+        if arg:
+            local.add(arg.arg)
+    declared_global: set[str] = set()
+    nonlocal_names: set[str] = set()
+    todo: list[ast.AST] = [node.body] if isinstance(node, ast.Lambda) else list(node.body)
+    while todo:
+        child = todo.pop()
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            local.add(child.name)
+            todo.extend(child.decorator_list)
+            if isinstance(child, ast.ClassDef):
+                todo.extend((*child.bases, *child.keywords))
+                continue
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            todo.extend(child.args.defaults)
+            todo.extend(d for d in child.args.kw_defaults if d is not None)
+            continue
+        if isinstance(child, ast.comprehension):
+            # The target belongs to the comprehension, walrus stores do not.
+            todo.extend((child.iter, *child.ifs))
+            continue
+        if isinstance(child, ast.Name) and isinstance(child.ctx, (ast.Store, ast.Del)):
+            local.add(child.id)
+        elif isinstance(child, ast.alias):
+            local.add(child.asname or child.name.split(".")[0])
+        elif isinstance(child, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and child.name:
+            local.add(child.name)
+        elif isinstance(child, ast.MatchMapping) and child.rest:
+            local.add(child.rest)
+        elif isinstance(child, ast.Global):
+            declared_global.update(child.names)
+        elif isinstance(child, ast.Nonlocal):
+            nonlocal_names.update(child.names)
+        todo.extend(ast.iter_child_nodes(child))
+    return local - declared_global - nonlocal_names, declared_global
+
+
+def _resolve_target(raw: str, bindings: _Bindings) -> str | None:
+    head, dot, tail = raw.partition(".")
+    target = bindings.get(head)
+    return target + dot + tail if target else None
+
+
+def _call_candidates(raw: str, bindings: _Bindings, module: str) -> tuple[str, ...]:
+    resolved = _resolve_target(raw, bindings)
+    if resolved:
+        return (resolved,)
+    if raw.partition(".")[0] in bindings:
+        # An unknown receiver can match a bare rule, never a qualified one.
+        return (raw.rsplit(".", 1)[-1],)
+    return (raw, f"{module}.{raw}") if module else (raw,)
 
 
 def _match_rule_pattern(candidates: tuple[str, ...], patterns: tuple[str, ...]) -> str | None:
@@ -388,16 +420,27 @@ class _CustomRuleVisitor(ast.NodeVisitor):
 
         self._in_async = False
         self._scope_stack: list[str] = [module_info.module_name] if module_info.module_name else []
-        self._imports_stack: list[dict[str, str]] = [dict(module_info.imports)]
-        self._var_types_stack: list[dict[str, str]] = [dict(module_info.module_var_types)]
+        self._globals: _Bindings = {**module_info.imports, **module_info.module_var_types}
+        self._bindings = self._globals
+        self._class_parent: _Bindings | None = None
+        self._walrus_parent: _Bindings | None = None
 
-    @property
-    def _imports(self) -> dict[str, str]:
-        return self._imports_stack[-1]
-
-    @property
-    def _var_types(self) -> dict[str, str]:
-        return self._var_types_stack[-1]
+    @contextmanager
+    def _scope(self, *, is_class: bool = False, comprehension: bool = False) -> Iterator[None]:
+        parent, class_parent = self._bindings, self._class_parent
+        walrus_parent = self._walrus_parent
+        # A method does not close over names in the class dictionary.
+        enclosing = parent if class_parent is None else class_parent
+        self._bindings = enclosing.copy()
+        self._class_parent = enclosing if is_class else None
+        self._walrus_parent = None
+        if comprehension:
+            self._walrus_parent = parent if walrus_parent is None else walrus_parent
+        try:
+            yield
+        finally:
+            self._bindings, self._class_parent = parent, class_parent
+            self._walrus_parent = walrus_parent
 
     def _enclosing_qualname(self) -> str:
         return ".".join(self._scope_stack)
@@ -410,7 +453,7 @@ class _CustomRuleVisitor(ast.NodeVisitor):
     def visit_Import(self, node: ast.Import) -> None:
         for alias in node.names:
             bound = alias.asname or alias.name.split(".")[0]
-            self._imports[bound] = alias.name if alias.asname else alias.name.split(".")[0]
+            self._bindings[bound] = alias.name if alias.asname else alias.name.split(".")[0]
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
         base_mod = _resolve_relative_module(
@@ -423,147 +466,203 @@ class _CustomRuleVisitor(ast.NodeVisitor):
             if alias.name == "*":
                 continue
             bound = alias.asname or alias.name
-            self._imports[bound] = f"{base_mod}.{alias.name}" if base_mod else alias.name
+            self._bindings[bound] = f"{base_mod}.{alias.name}" if base_mod else alias.name
 
-    def _record_target_type(self, target: ast.AST, rhs_expr: ast.AST | None) -> None:
-        if not isinstance(target, ast.Name) or rhs_expr is None:
-            return
-        if isinstance(rhs_expr, ast.Call):
-            raw = expr_to_dotted(rhs_expr.func)
+    def visit_Name(self, node: ast.Name) -> None:
+        if isinstance(node.ctx, (ast.Store, ast.Del)):
+            self._bindings[node.id] = None
+
+    def _value_target(self, value: ast.expr) -> str | None:
+        # Track explicit aliases and the existing simple constructor inference.
+        expr = value.func if isinstance(value, ast.Call) else value
+        if isinstance(expr, (ast.Name, ast.Attribute)):
+            raw = expr_to_dotted(expr)
             if raw:
-                resolved = _resolve_call_targets(
-                    raw,
-                    self._imports,
-                    self._var_types,
-                    self.module_info.module_name,
-                )
-                if resolved:
-                    self._var_types[target.id] = resolved[0]
-                    return
-        self._var_types.pop(target.id, None)
+                return _resolve_target(raw, self._bindings)
+        return None
+
+    def _bind(self, target: ast.expr, value: str | None) -> None:
+        if isinstance(target, ast.Name):
+            self._bindings[target.id] = value
+        else:
+            self.visit(target)
 
     def visit_Assign(self, node: ast.Assign) -> None:
         self.visit(node.value)
+        value = self._value_target(node.value)
         for target in node.targets:
-            self._record_target_type(target, node.value)
-            self.visit(target)
+            self._bind(target, value)
 
     def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
         if node.value is not None:
             self.visit(node.value)
-            self._record_target_type(node.target, node.value)
-        self.visit(node.target)
+            self._bind(node.target, self._value_target(node.value))
 
-    def visit_With(self, node: ast.With) -> None:
-        for item in node.items:
-            self.visit(item.context_expr)
-            if item.optional_vars is not None:
-                self._record_target_type(item.optional_vars, item.context_expr)
-                self.visit(item.optional_vars)
-        for stmt in node.body:
-            self.visit(stmt)
-
-    def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
-        for item in node.items:
-            self.visit(item.context_expr)
-            if item.optional_vars is not None:
-                self._record_target_type(item.optional_vars, item.context_expr)
-                self.visit(item.optional_vars)
-        for stmt in node.body:
-            self.visit(stmt)
-
-    def _visit_function(
-        self,
-        node: ast.FunctionDef | ast.AsyncFunctionDef,
-        *,
-        is_async: bool,
-    ) -> None:
-        for dec in node.decorator_list:
-            self.visit(dec)
-        for default in node.args.defaults:
-            self.visit(default)
-        for kw_default in node.args.kw_defaults:
-            if kw_default is not None:
-                self.visit(kw_default)
-
-        prev_async = self._in_async
-        self._in_async = is_async
-        self._scope_stack.append(node.name)
-        child_imports = dict(self._imports)
-        child_vars = dict(self._var_types)
-        for arg in (
-            *node.args.posonlyargs,
-            *node.args.args,
-            *node.args.kwonlyargs,
+    def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
+        self.visit(node.value)
+        value = self._value_target(node.value)
+        self._bind(node.target, value)
+        # Comprehensions bind walrus targets in the enclosing scope but may run zero times.
+        if (
+            self._walrus_parent is not None
+            and isinstance(node.target, ast.Name)
+            and self._walrus_parent.get(node.target.id) != value
         ):
-            child_vars.pop(arg.arg, None)
-        if node.args.vararg is not None:
-            child_vars.pop(node.args.vararg.arg, None)
-        if node.args.kwarg is not None:
-            child_vars.pop(node.args.kwarg.arg, None)
+            self._walrus_parent[node.target.id] = None
 
-        self._imports_stack.append(child_imports)
-        self._var_types_stack.append(child_vars)
-        try:
-            for stmt in node.body:
-                self.visit(stmt)
-        finally:
-            self._var_types_stack.pop()
-            self._imports_stack.pop()
-            self._scope_stack.pop()
-            self._in_async = prev_async
+    def visit_withitem(self, node: ast.withitem) -> None:
+        self.visit(node.context_expr)
+        if node.optional_vars is not None:
+            value = node.context_expr
+            self._bind(
+                node.optional_vars,
+                self._value_target(value) if isinstance(value, ast.Call) else None,
+            )
 
-    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
-        self._visit_function(node, is_async=False)
+    def _merge(self, other: _Bindings) -> None:
+        """Keep a target only when both paths agree on it."""
+        for name in self._bindings.keys() | other.keys():
+            if self._bindings.get(name) != other.get(name):
+                self._bindings[name] = None
 
-    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
-        self._visit_function(node, is_async=True)
+    def _visit_all(self, nodes: Sequence[ast.AST]) -> None:
+        for node in nodes:
+            self.visit(node)
+
+    def visit_If(self, node: ast.If | ast.IfExp) -> None:
+        self.visit(node.test)
+        before = self._bindings
+        self._bindings = before.copy()
+        self._visit_all(node.body if isinstance(node, ast.If) else [node.body])
+        taken, self._bindings = self._bindings, before
+        self._visit_all(node.orelse if isinstance(node, ast.If) else [node.orelse])
+        self._merge(taken)
+
+    visit_IfExp = visit_If
+
+    def visit_BoolOp(self, node: ast.BoolOp) -> None:
+        self.visit(node.values[0])
+        before = self._bindings.copy()
+        for value in node.values[1:]:
+            self.visit(value)
+            self._merge(before)
+
+    def visit_Match(self, node: ast.Match) -> None:
+        self.visit(node.subject)
+        before = self._bindings.copy()
+        for case in node.cases:
+            joined, self._bindings = self._bindings, before.copy()
+            for pattern in ast.walk(case.pattern):
+                if isinstance(pattern, (ast.MatchAs, ast.MatchStar)) and pattern.name:
+                    self._bindings[pattern.name] = None
+                elif isinstance(pattern, ast.MatchMapping) and pattern.rest:
+                    self._bindings[pattern.rest] = None
+            if case.guard:
+                self.visit(case.guard)
+            self._visit_all(case.body)
+            branch, self._bindings = self._bindings, joined
+            self._merge(branch)
+
+    def visit_For(self, node: ast.For | ast.AsyncFor | ast.While) -> None:
+        self.visit(node.test if isinstance(node, ast.While) else node.iter)
+        before = self._bindings.copy()
+        if not isinstance(node, ast.While):
+            self.visit(node.target)
+        self._visit_all(node.body)
+        self._merge(before)
+        self._visit_all(node.orelse)
+
+    visit_AsyncFor = visit_For
+    visit_While = visit_For
+
+    def visit_Try(self, node: ast.Try | ast.TryStar) -> None:
+        before = self._bindings.copy()
+        self._visit_all(node.body)
+        after = self._bindings.copy()
+        self._visit_all(node.orelse)
+        for handler in node.handlers:
+            success = self._bindings
+            self._bindings = before.copy()
+            self._merge(after)
+            if handler.type:
+                self.visit(handler.type)
+            if handler.name:
+                self._bindings[handler.name] = None
+            self._visit_all(handler.body)
+            if handler.name:
+                self._bindings[handler.name] = None
+            failed, self._bindings = self._bindings, success
+            self._merge(failed)
+        self._visit_all(node.finalbody)
+
+    visit_TryStar = visit_Try
+
+    def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef | ast.Lambda) -> None:
+        if not isinstance(node, ast.Lambda):
+            self._visit_all(node.decorator_list)
+        self._visit_all(node.args.defaults)
+        for default in node.args.kw_defaults:
+            if default is not None:
+                self.visit(default)
+        if not isinstance(node, ast.Lambda):
+            self._bindings[node.name] = self._enclosing_qualname() + "." + node.name
+            self._scope_stack.append(node.name)
+
+        was_async = self._in_async
+        self._in_async = isinstance(node, ast.AsyncFunctionDef)
+        with self._scope():
+            local, declared_global = _function_bindings(node)
+            self._bindings.update(dict.fromkeys(local))
+            for name in declared_global:
+                self._bindings[name] = self._globals.get(name)
+            if isinstance(node, ast.Lambda):
+                self.visit(node.body)
+            else:
+                self._visit_all(node.body)
+                self._scope_stack.pop()
+        self._in_async = was_async
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+    visit_Lambda = visit_FunctionDef
 
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
-        for dec in node.decorator_list:
-            self.visit(dec)
-        for base in node.bases:
-            self.visit(base)
-        for kw in node.keywords:
-            self.visit(kw)
-
-        prev_async = self._in_async
-        self._in_async = False
+        self._visit_all(node.decorator_list)
+        self._visit_all(node.bases)
+        self._visit_all(node.keywords)
+        was_async = self._in_async
         self._scope_stack.append(node.name)
-        self._imports_stack.append(dict(self._imports))
-        self._var_types_stack.append(dict(self._var_types))
-        try:
-            for stmt in node.body:
-                self.visit(stmt)
-        finally:
-            self._var_types_stack.pop()
-            self._imports_stack.pop()
-            self._scope_stack.pop()
-            self._in_async = prev_async
-
-    def visit_Lambda(self, node: ast.Lambda) -> None:
-        for default in node.args.defaults:
-            self.visit(default)
-        for kw_default in node.args.kw_defaults:
-            if kw_default is not None:
-                self.visit(kw_default)
-
-        prev_async = self._in_async
         self._in_async = False
-        try:
-            self.visit(node.body)
-        finally:
-            self._in_async = prev_async
+        with self._scope(is_class=True):
+            self._visit_all(node.body)
+        self._scope_stack.pop()
+        self._in_async = was_async
+        self._bindings[node.name] = self._enclosing_qualname() + "." + node.name
+
+    def visit_ListComp(
+        self, node: ast.ListComp | ast.GeneratorExp | ast.SetComp | ast.DictComp
+    ) -> None:
+        # Only the outermost iterable runs in the surrounding scope.
+        self.visit(node.generators[0].iter)
+        with self._scope(comprehension=True):
+            for i, gen in enumerate(node.generators):
+                if i:
+                    self.visit(gen.iter)
+                self.visit(gen.target)
+                self._visit_all(gen.ifs)
+            if isinstance(node, ast.DictComp):
+                self.visit(node.key)
+                self.visit(node.value)
+            else:
+                self.visit(node.elt)
+
+    visit_DictComp = visit_ListComp
+    visit_SetComp = visit_ListComp
+    visit_GeneratorExp = visit_ListComp
 
     def visit_Call(self, node: ast.Call) -> None:
         raw_dotted = expr_to_dotted(node.func)
         if raw_dotted:
-            candidates = _resolve_call_targets(
-                raw_dotted,
-                self._imports,
-                self._var_types,
-                self.module_info.module_name,
-            )
+            candidates = _call_candidates(raw_dotted, self._bindings, self.module_info.module_name)
             enclosing = self._enclosing_qualname()
             for rule in self.rules:
                 if rule.async_only and not self._in_async:

@@ -24,6 +24,7 @@ from asyncvet.models import (
     RuleSpec,
     Severity,
 )
+from asyncvet.parallel import PARALLEL_MIN_FILES
 from asyncvet.plugins import (
     AsyncVetPlugin,
     CustomRuleSpec,
@@ -256,6 +257,180 @@ async def handler() -> None:
     assert all(d.suggestion == "Use async_fetch()." for d in diags)
     assert all(d.fingerprint for d in diags)
     assert evaluate_custom_rules(None, mod.rel_posix, mod, rules) == []
+
+
+_SDK_RULE = CustomRuleSpec(
+    id="CORP001",
+    name="blocking-sdk",
+    severity=Severity.ERROR,
+    message="Blocking SDK call",
+    calls=("internal_sdk.sync_fetch", "internal_sdk.Client.query"),
+)
+
+
+def _sdk_lines(tmp_path: Path, code: str) -> list[int]:
+    mod = next(iter(_index_single_source(tmp_path, code).modules.values()))
+    diags = evaluate_custom_rules(mod.tree, mod.rel_posix, mod, [_SDK_RULE])
+    return [d.location.line for d in diags]
+
+
+@pytest.mark.parametrize("args", ["sdk", "sdk, /", "*sdk", "*, sdk", "**sdk"])
+def test_custom_rules_parameter_shadows_import(tmp_path: Path, args: str) -> None:
+    code = f"""\
+import internal_sdk as sdk
+async def shadow({args}):
+    sdk.sync_fetch()
+async def real():
+    sdk.sync_fetch()
+"""
+    assert _sdk_lines(tmp_path, code) == [5]
+
+
+def test_custom_rules_local_binding_and_reimport(tmp_path: Path) -> None:
+    code = """\
+import internal_sdk as sdk
+from internal_sdk import sync_fetch as fetch
+async def handler(other):
+    sdk.sync_fetch()  # local throughout, even before the first store
+    sdk = other
+    sdk.sync_fetch()
+    def fetch():
+        pass
+    fetch()
+    import internal_sdk as sdk
+    sdk.sync_fetch()
+    fetch = sdk.sync_fetch
+    fetch()
+    client = sdk.Client()
+    client.query()
+    client = other
+    client.query()
+    sdk = other
+    sdk.sync_fetch()
+"""
+    assert _sdk_lines(tmp_path, code) == [11, 13, 15]
+
+
+def test_custom_rules_method_skips_class_scope_and_respects_closures(tmp_path: Path) -> None:
+    code = """\
+import internal_sdk as sdk
+def outer(sdk):
+    async def closure():
+        nonlocal sdk
+        sdk.sync_fetch()
+    async def use_global():
+        global sdk
+        sdk.sync_fetch()
+class C:
+    sdk = None
+    async def method(self):
+        sdk.sync_fetch()
+def factory():
+    import internal_sdk as lib
+    async def inner():
+        nonlocal lib
+        lib.sync_fetch()
+"""
+    assert _sdk_lines(tmp_path, code) == [8, 12, 17]
+
+
+def test_custom_rules_targets_and_comprehension_scope(tmp_path: Path) -> None:
+    code = """\
+import internal_sdk as sdk
+async def handler(items, manager):
+    [sdk.sync_fetch() for sdk in sdk.sync_fetch() if sdk.sync_fetch()]
+    sdk.sync_fetch()
+    import internal_sdk as lib
+    async with manager as lib:
+        lib.sync_fetch()
+    import internal_sdk as exc
+    try:
+        pass
+    except Exception as exc:
+        exc.sync_fetch()
+    import internal_sdk as alias
+    for _, alias in items:
+        alias.sync_fetch()
+"""
+    assert _sdk_lines(tmp_path, code) == [3, 4]
+
+
+def test_custom_rules_only_keep_bindings_that_agree_after_a_branch(tmp_path: Path) -> None:
+    code = """\
+import internal_sdk
+async def run(flag, other):
+    import internal_sdk as sdk
+    if flag:
+        sdk = other
+    else:
+        sdk.sync_fetch()
+    sdk.sync_fetch()
+    if flag:
+        sdk = internal_sdk
+    else:
+        import internal_sdk as sdk
+    sdk.sync_fetch()
+async def shadow(internal_sdk):
+    internal_sdk.sync_fetch()
+"""
+    assert _sdk_lines(tmp_path, code) == [7, 13]
+
+
+def test_custom_rules_alternative_bindings_do_not_leak(tmp_path: Path) -> None:
+    code = """\
+async def run(flag, value):
+    import internal_sdk as sdk
+    match value:
+        case {"client": sdk}:
+            sdk.sync_fetch()
+        case _:
+            sdk.sync_fetch()
+    sdk.sync_fetch()
+    flag and (sdk := other)
+    import internal_sdk as sdk
+    [(sdk := value) for value in items]
+    sdk.sync_fetch()
+"""
+    assert _sdk_lines(tmp_path, code) == [7]
+
+
+def test_custom_rules_bare_names_still_match_unknown_receivers(tmp_path: Path) -> None:
+    code = """\
+import internal_sdk as sdk
+callback = lambda sdk: sdk.sync_fetch()
+async def run(sdk):
+    sdk.sync_fetch()
+    sdk.my_sync_fetch()
+"""
+    mod = next(iter(_index_single_source(tmp_path, code).modules.values()))
+    bare = CustomRuleSpec("ORG001", "bare", Severity.WARNING, "Use async", ("sync_fetch",), False)
+    diags = evaluate_custom_rules(mod.tree, mod.rel_posix, mod, [bare, _SDK_RULE])
+    assert [(d.rule_id, d.location.line) for d in diags] == [("ORG001", 2), ("ORG001", 4)]
+
+
+@pytest.mark.parametrize("jobs", [1, 2])
+def test_custom_rule_shadowing_cache_and_suppressions(tmp_path: Path, jobs: int) -> None:
+    code = """\
+import internal_sdk as sdk
+async def real():
+    sdk.sync_fetch()
+    sdk.sync_fetch()  # asyncvet: ignore[CORP001]
+async def shadow(sdk):
+    sdk.sync_fetch()  # asyncvet: ignore[CORP001]
+"""
+    (tmp_path / "app.py").write_text(code, encoding="utf-8")
+    if jobs > 1:
+        for i in range(PARALLEL_MIN_FILES - 1):
+            (tmp_path / f"empty_{i}.py").touch()
+    cfg = AsyncVetConfig(
+        custom_rules=(_SDK_RULE,), jobs=jobs, use_cache=True, warn_unused_ignores=True
+    )
+    for _ in range(2):
+        report = analyze_paths([tmp_path], root=tmp_path, config=cfg)
+        assert [(d.rule_id, d.location.line) for d in report.diagnostics] == [
+            ("CORP001", 3),
+            ("unused-ignore", 6),
+        ]
 
 
 def test_evaluate_custom_rules_scope_boundaries_and_async_only(tmp_path: Path) -> None:
