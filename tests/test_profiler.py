@@ -409,6 +409,66 @@ def test_resumed_trace_duration_excludes_stopped_gap_and_offsets_stay_monotonic(
         loop.close()
 
 
+def test_late_heartbeat_records_measured_stall_without_background_sample(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tracer = _controlled_tracer()
+    loop = asyncio.new_event_loop()
+    tracer._loop = loop
+    try:
+        monkeypatch.setattr(time, "monotonic_ns", lambda: 1_023_000_000)
+        tracer._beat()
+        assert len(tracer._stalls) == 1
+        stall = tracer._stalls[0]
+        assert stall.start_offset_ms == 5.0
+        assert stall.duration_ms == 18.0
+        assert stall.top_frame == "<unknown>"
+        assert stall.frames == ()
+        # A later on-time heartbeat cannot duplicate the missed-sample event.
+        monkeypatch.setattr(time, "monotonic_ns", lambda: 1_028_000_000)
+        tracer._beat()
+        assert tracer.stop().stalls == (stall,)
+    finally:
+        tracer.stop()
+        loop.close()
+
+
+def test_heartbeat_age_above_threshold_is_not_deadline_lateness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tracer = _controlled_tracer()
+    loop = asyncio.new_event_loop()
+    tracer._loop = loop
+    try:
+        monkeypatch.setattr(time, "monotonic_ns", lambda: 1_014_000_000)
+        tracer._beat()  # Age is 14ms, but deadline lateness is only 9ms.
+        assert tracer.stop().stalls == ()
+    finally:
+        tracer.stop()
+        loop.close()
+
+
+def test_heartbeat_closes_sampled_episode_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    from asyncvet import profiler
+
+    tracer = _controlled_tracer()
+    loop = asyncio.new_event_loop()
+    tracer._loop = loop
+    try:
+        frame = "fixture.py:1 in task"
+        monkeypatch.setattr(profiler, "_capture_loop_frames", lambda _thread_id: (frame, (frame,)))
+        _sample_once(tracer, monkeypatch, 1_020_000_000)
+        monkeypatch.setattr(time, "monotonic_ns", lambda: 1_023_000_000)
+        tracer._beat()
+        report = tracer.stop()
+        assert len(report.stalls) == 1
+        assert report.stalls[0].duration_ms == 18.0
+        assert report.stalls[0].top_frame == frame
+    finally:
+        tracer.stop()
+        loop.close()
+
+
 def test_tracer_uses_deadline_cadence_without_changing_reported_interval() -> None:
     tracer = EventLoopTracer(threshold_ms=10.0, sample_interval_ms=100.0)
     assert tracer.effective_sample_interval_ms == 5.0

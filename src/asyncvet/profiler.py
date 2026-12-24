@@ -307,6 +307,17 @@ class EventLoopTracer:
         now = time.monotonic_ns()
         task_count = self._safe_task_count()
         with self._lock:
+            deadline = self._next_hb_deadline_ns
+            # A short stall can start and end between background samples,
+            # especially on platforms with coarse thread wake-up granularity.
+            # Its completed heartbeat still measures deadline lateness.
+            # Do not attribute the heartbeat's own stack to that missed sample.
+            if self._episode_hb_ns is not None:
+                self._flush_episode_locked(now)
+            elif (now - deadline) / 1_000_000.0 >= self.threshold_ms:
+                self._episode_hb_ns = deadline
+                self._episode_tasks = self._last_task_count
+                self._flush_episode_locked(now)
             self._last_hb_ns = now
             self._last_task_count = task_count
             self._next_hb_deadline_ns = now + int(self.effective_sample_interval_ms * 1_000_000)
