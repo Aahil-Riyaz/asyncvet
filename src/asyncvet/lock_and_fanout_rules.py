@@ -16,6 +16,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from asyncvet.cancel_settlement import CancelSettlement, is_container_annotation
 from asyncvet.cfg import ControlFlowGraph
 from asyncvet.config import AsyncVetConfig
 from asyncvet.indexer import (
@@ -539,99 +540,64 @@ def _is_task_annotation(annotation: ast.AST) -> bool:
     return False
 
 
-def _collect_task_vars(func_node: ast.AsyncFunctionDef, mod: ModuleInfo) -> set[str]:
-    factory_names = _import_aliases(mod, frozenset(_TASK_FACTORIES))
-    has_task_group = "TaskGroup" in (mod.source or "")
-    names: set[str] = set()
-    all_args = [
-        *func_node.args.posonlyargs,
-        *func_node.args.args,
-        *func_node.args.kwonlyargs,
+def _declared_task_names(
+    func_node: ast.AsyncFunctionDef,
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Return `(tasks, containers)` for names whose annotation mentions `Task`."""
+    args = func_node.args
+    declared = [
+        (arg.arg, arg.annotation) for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)
     ]
-    for arg in all_args:
-        if arg.annotation is not None and _is_task_annotation(arg.annotation):
-            names.add(arg.arg)
     for node in _scope_nodes(func_node):
-        target: ast.AST
-        value: ast.expr | None
-        if isinstance(node, ast.Assign) and len(node.targets) == 1:
-            target, value = node.targets[0], node.value
-        elif isinstance(node, ast.AnnAssign):
-            target, value = node.target, node.value
-            if isinstance(target, ast.Name) and _is_task_annotation(node.annotation):
-                names.add(target.id)
-        else:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            declared.append((node.target.id, node.annotation))
+    tasks: set[str] = set()
+    containers: set[str] = set()
+    for name, annotation in declared:
+        if annotation is None or not _is_task_annotation(annotation):
             continue
-        if not isinstance(target, ast.Name) or not isinstance(value, ast.Call):
-            continue
-        func = value.func
-        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
-        if name in factory_names or (name == "create_task" and has_task_group):
-            names.add(target.id)
-    return names
-
-
-def _consumed_task_vars(func_node: ast.AsyncFunctionDef) -> set[str]:
-    consumed: set[str] = set()
-    for node in _scope_nodes(func_node):
-        if isinstance(node, ast.Await):
-            value = node.value
-            if isinstance(value, ast.Call):
-                consumed.update(sub.id for sub in ast.walk(value) if isinstance(sub, ast.Name))
-            elif isinstance(value, ast.Name):
-                consumed.add(value.id)
-        elif isinstance(node, ast.Return) and isinstance(node.value, ast.Name):
-            consumed.add(node.value.id)
-        elif (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr in {"append", "add"}
-            and isinstance(node.func.value, ast.Name)
-        ):
-            consumed.update(a.id for a in node.args if isinstance(a, ast.Name))
-    return consumed
-
-
-def _cancel_is_cleanup_loop(func_node: ast.AsyncFunctionDef, cancel: ast.Call) -> bool:
-    for node in _scope_nodes(func_node):
-        if not isinstance(node, (ast.For, ast.AsyncFor)):
-            continue
-        if (
-            isinstance(node.iter, ast.Name)
-            and isinstance(node.target, ast.Name)
-            and isinstance(cancel.func, ast.Attribute)
-            and isinstance(cancel.func.value, ast.Name)
-            and cancel.func.value.id == node.target.id
-        ):
-            return True
-    return False
+        (containers if is_container_annotation(annotation) else tasks).add(name)
+    return frozenset(tasks - containers), frozenset(containers)
 
 
 def _collect_av025_raw(
     func_node: ast.AsyncFunctionDef,
     fn: FunctionInfo,
     mod: ModuleInfo,
+    index: ProjectIndex | None,
 ) -> list[RawIntraDiagnostic]:
     if not any(
         isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "cancel"
         for n in _scope_nodes(func_node)
     ):
         return []
-    task_vars = _collect_task_vars(func_node, mod)
-    if not task_vars:
-        return []
-    consumed = _consumed_task_vars(func_node)
+    factory_names = _import_aliases(mod, frozenset(_TASK_FACTORIES))
+    has_task_group = "TaskGroup" in (mod.source or "")
+
+    def _is_task_factory(call: ast.Call) -> bool:
+        func = call.func
+        name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+        return name in factory_names or (name == "create_task" and has_task_group)
+
+    declared_tasks, declared_containers = _declared_task_names(func_node)
+    settlement = CancelSettlement(
+        fn,
+        func_node,
+        mod,
+        index,
+        declared_tasks=declared_tasks,
+        declared_containers=declared_containers,
+        is_task_factory=_is_task_factory,
+        load_ast=_ensure_tree,
+    )
     out: list[RawIntraDiagnostic] = []
-    for node in _scope_nodes(func_node):
-        if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
-            continue
-        if node.func.attr != "cancel" or not isinstance(node.func.value, ast.Name):
-            continue
-        name = node.func.value.id
-        if name not in task_vars or name in consumed:
-            continue
-        if _cancel_is_cleanup_loop(func_node, node):
-            continue
+    for cancelled in settlement.unsettled():
+        node, name = cancelled.call, cancelled.name
+        reason = (
+            "a path to the function exit never awaits or returns the task"
+            if cancelled.settled_elsewhere
+            else "the task is never awaited or returned before the function exits"
+        )
         expr = extract_snippet(mod.lines, node, f"{name}.cancel()").splitlines()[0]
         out.append(
             RawIntraDiagnostic(
@@ -640,10 +606,7 @@ def _collect_av025_raw(
                 col=node.col_offset + 1,
                 end_line=getattr(node, "end_lineno", None),
                 end_col=getattr(node, "end_col_offset", None),
-                message=(
-                    f"`{name}.cancel()` requests cancellation but the task is never awaited "
-                    "or returned before the function exits"
-                ),
+                message=(f"`{name}.cancel()` requests cancellation but {reason}"),
                 symbol=name,
                 suggestion=(
                     f"Avoid `Task exception was never retrieved` by awaiting `{name}` "
@@ -1136,7 +1099,7 @@ def collect_v070_raw_diagnostics(
     if may023:
         raw.extend(_collect_av023_raw(func_node, func_info, module_index, project_index))
     if may025:
-        raw.extend(_collect_av025_raw(func_node, func_info, module_index))
+        raw.extend(_collect_av025_raw(func_node, func_info, module_index, project_index))
     raw.sort(key=lambda r: (r.line, r.col, r.rule_id))
     return _raw_to_diagnostics(raw, module_index, rel_path, config=config)
 

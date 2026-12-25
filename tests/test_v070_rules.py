@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+import pytest
+
 from asyncvet.analyzer import analyze_paths
 from asyncvet.cache import CACHE_SCHEMA_VERSION
 from asyncvet.config import AsyncVetConfig
@@ -425,6 +427,400 @@ def test_av025_rule_selection_off(tmp_path: Path) -> None:
     )
     cfg = AsyncVetConfig(ignore=("AV025",))
     assert _eval(tmp_path, code, rule_id="AV025", config=cfg) == []
+
+
+_AV025_PRELUDE = """
+import asyncio
+import contextlib
+
+async def work() -> None:
+    await asyncio.sleep(0)
+
+async def log_task(task) -> None:
+    await asyncio.sleep(0)
+
+async def join(task) -> None:
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+async def maybe_join(task, flag) -> None:
+    if flag:
+        await task
+
+"""
+
+_AV025_UNSETTLED = {
+    "conditional_await": """
+async def f(t: asyncio.Task, should_join: bool):
+    t.cancel()  # BAD
+    if should_join:
+        await t
+""",
+    "unrelated_await": """
+async def f(t: asyncio.Task):
+    t.cancel()  # BAD
+    await log_task(t)
+""",
+    "discard_into_local": """
+async def f(t: asyncio.Task):
+    tasks = []
+    t.cancel()  # BAD
+    tasks.append(t)
+""",
+    "timed_wait": """
+async def f(t: asyncio.Task):
+    t.cancel()  # BAD
+    await asyncio.wait({t}, timeout=0.01)
+""",
+    "timed_wait_ignores_pending": """
+async def f(t: asyncio.Task):
+    t.cancel()  # BAD
+    done, pending = await asyncio.wait({t}, timeout=0.01)
+    if pending:
+        print("still running")
+""",
+    "timed_shield": """
+async def f(t: asyncio.Task):
+    t.cancel()  # BAD
+    try:
+        await asyncio.wait_for(asyncio.shield(t), 1)
+    except asyncio.TimeoutError:
+        pass
+""",
+    "early_return": """
+async def f(t: asyncio.Task, flag: bool):
+    t.cancel()  # BAD
+    if flag:
+        return
+    await t
+""",
+    "raise_before_await": """
+async def f(t: asyncio.Task, flag: bool):
+    try:
+        await work()
+    except ValueError:
+        t.cancel()  # BAD
+        raise
+    await t
+""",
+    "other_await_raises_first": """
+async def f(t: asyncio.Task):
+    t.cancel()  # BAD
+    try:
+        await work()
+        await t
+    except ValueError:
+        print("failed")
+""",
+    "await_before_cancel_is_timed": """
+async def f(t: asyncio.Task):
+    await asyncio.wait({t}, timeout=1)
+    t.cancel()  # BAD
+""",
+    "await_before_cancel_can_be_skipped": """
+async def f(t: asyncio.Task, flag: bool):
+    if flag:
+        await t
+    t.cancel()  # BAD
+""",
+    "rebound_before_await": """
+async def f(t: asyncio.Task):
+    t.cancel()  # BAD
+    t = asyncio.create_task(work())
+    await t
+""",
+    "alias_holds_older_task": """
+async def f():
+    t = asyncio.create_task(work())
+    old = t
+    t = asyncio.create_task(work())
+    t.cancel()  # BAD
+    await old
+""",
+    "alias_cancelled": """
+async def f():
+    t = asyncio.create_task(work())
+    alias = t
+    alias.cancel()  # BAD
+""",
+    "container_without_gather": """
+async def f(tasks: list[asyncio.Task[None]]):
+    for t in tasks:
+        t.cancel()  # BAD
+""",
+    "container_only_last_awaited": """
+async def f(tasks: list[asyncio.Task[None]]):
+    for t in tasks:
+        t.cancel()  # BAD
+    await t
+""",
+    "created_container_without_gather": """
+async def f(n: int):
+    tasks = [asyncio.create_task(work()) for _ in range(n)]
+    for t in tasks:
+        t.cancel()  # BAD
+""",
+    "pending_without_gather": """
+async def f(tasks: set[asyncio.Task[None]]):
+    done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    for t in pending:
+        t.cancel()  # BAD
+    return [t.result() for t in done]
+""",
+    "one_of_two_awaited": """
+async def f():
+    a = asyncio.create_task(work())
+    b = asyncio.create_task(work())
+    for t in (a, b):
+        t.cancel()  # BAD
+    await a
+""",
+    "helper_joins_conditionally": """
+async def f(t: asyncio.Task, flag: bool):
+    t.cancel()  # BAD
+    await maybe_join(t, flag)
+""",
+    "container_cleared": """
+async def f(tasks: list[asyncio.Task[None]]):
+    for t in tasks:
+        t.cancel()  # BAD
+    tasks.clear()
+    await asyncio.gather(*tasks)
+""",
+    "return_other_value": """
+async def f(t: asyncio.Task):
+    t.cancel()  # BAD
+    return t.cancelled()
+""",
+}
+
+_AV025_SETTLED = {
+    "suppressed_await": """
+async def f(t: asyncio.Task):
+    t.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await t
+""",
+    "try_except_await": """
+async def f(t: asyncio.Task):
+    t.cancel()
+    try:
+        await t
+    except asyncio.CancelledError:
+        pass
+""",
+    "await_in_finally": """
+async def f(flag: bool):
+    t = asyncio.create_task(work())
+    try:
+        if flag:
+            return
+        await work()
+    finally:
+        t.cancel()
+        await asyncio.gather(t, return_exceptions=True)
+""",
+    "raise_through_finally": """
+async def f(t: asyncio.Task):
+    try:
+        await work()
+    except ValueError:
+        t.cancel()
+        raise
+    finally:
+        await asyncio.wait([t])
+""",
+    "both_branches_await": """
+async def f(t: asyncio.Task, flag: bool):
+    t.cancel()
+    if flag:
+        await t
+    else:
+        await asyncio.wait_for(t, 5)
+""",
+    "same_condition": """
+async def f(flag: bool):
+    t = None
+    if flag:
+        t = asyncio.create_task(work())
+    if t is not None:
+        t.cancel()
+    await work()
+    if t is not None:
+        await t
+""",
+    "same_flag": """
+async def f(t: asyncio.Task, flag: bool):
+    if flag:
+        t.cancel()
+    await work()
+    if flag:
+        await t
+""",
+    "done_check": """
+async def f(t: asyncio.Task):
+    t.cancel()
+    if not t.done():
+        await t
+""",
+    "cancel_result": """
+async def f(t: asyncio.Task):
+    if t.cancel():
+        await t
+""",
+    "already_awaited": """
+async def f(t: asyncio.Task):
+    await t
+    t.cancel()
+""",
+    "alias_awaited": """
+async def f():
+    t = asyncio.create_task(work())
+    alias = t
+    t.cancel()
+    t = None
+    await alias
+""",
+    "container_gathered": """
+async def f(n: int):
+    tasks = []
+    for _ in range(n):
+        tasks.append(asyncio.create_task(work()))
+    for t in tasks:
+        t.cancel()
+    await asyncio.gather(*tasks, return_exceptions=True)
+""",
+    "container_awaited_in_loop": """
+async def f(tasks: dict[str, asyncio.Task[None]]):
+    for t in tasks.values():
+        t.cancel()
+    for name, t in tasks.items():
+        try:
+            await t
+        except asyncio.CancelledError:
+            pass
+""",
+    "comprehension_cancel": """
+async def f(tasks: list[asyncio.Task[None]]):
+    [t.cancel() for t in tasks]
+    waiter = asyncio.gather(*tasks, return_exceptions=True)
+    await waiter
+""",
+    "appended_before_cancel": """
+async def f(others: list[asyncio.Task[None]]):
+    t = asyncio.create_task(work())
+    others.append(t)
+    t.cancel()
+    await asyncio.wait(others)
+""",
+    "pending_covered_by_all_tasks": """
+async def f():
+    a = asyncio.create_task(work())
+    b = asyncio.create_task(work())
+    done, pending = await asyncio.wait({a, b}, return_when=asyncio.FIRST_COMPLETED)
+    for t in pending:
+        t.cancel()
+    await asyncio.gather(a, b, return_exceptions=True)
+""",
+    "awaited_one_by_one": """
+async def f():
+    a = asyncio.create_task(work())
+    b = asyncio.create_task(work())
+    for t in (a, b):
+        t.cancel()
+    await join(a)
+    await join(b)
+""",
+    "timed_wait_then_join": """
+async def f(t: asyncio.Task):
+    t.cancel()
+    done, pending = await asyncio.wait({t}, timeout=0.01)
+    if pending:
+        await asyncio.gather(*pending, return_exceptions=True)
+""",
+    "timed_wait_returns_pending": """
+async def f(t: asyncio.Task):
+    t.cancel()
+    _, pending = await asyncio.wait({t}, timeout=0.01)
+    return pending
+""",
+    "timed_wait_retry_loop": """
+async def f(tasks: set[asyncio.Task[None]]):
+    for t in tasks:
+        t.cancel()
+    while tasks:
+        _, tasks = await asyncio.wait(tasks, timeout=1)
+""",
+    "return_in_collection": """
+async def f(t: asyncio.Task, other: asyncio.Task):
+    t.cancel()
+    return [t, other]
+""",
+    "handed_to_owner": """
+class Pool:
+    def __init__(self):
+        self._stopping = set()
+
+    async def f(self, t: asyncio.Task):
+        t.cancel()
+        self._stopping.add(t)
+""",
+    "handed_to_caller_list": """
+async def f(t: asyncio.Task, stopping: list):
+    t.cancel()
+    stopping.append(t)
+""",
+    "project_consumer": """
+async def f(t: asyncio.Task):
+    t.cancel()
+    await join(task=t)
+""",
+    "task_group_owner": """
+async def f():
+    async with asyncio.TaskGroup() as tg:
+        t = tg.create_task(work())
+        await work()
+        t.cancel()
+""",
+    "not_a_task_any_more": """
+async def f(loop):
+    t = asyncio.create_task(work())
+    await t
+    t = loop.call_later(1, print)
+    t.cancel()
+""",
+}
+
+
+@pytest.mark.parametrize("name", _AV025_UNSETTLED)
+def test_av025_flags_paths_that_leave_the_task_unsettled(tmp_path: Path, name: str) -> None:
+    code = _AV025_PRELUDE + _AV025_UNSETTLED[name]
+    expected = [i for i, line in enumerate(code.splitlines(), 1) if line.endswith("# BAD")]
+    diags = _eval(tmp_path, code, rule_id="AV025")
+    assert [d.location.line for d in diags] == expected
+
+
+@pytest.mark.parametrize("name", _AV025_SETTLED)
+def test_av025_accepts_settlement_on_every_path(tmp_path: Path, name: str) -> None:
+    code = _AV025_PRELUDE + _AV025_SETTLED[name]
+    assert _eval(tmp_path, code, rule_id="AV025") == []
+
+
+def test_av025_cold_and_warm_cache_agree(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    src.mkdir()
+    for prefix, cases in (("bad", _AV025_UNSETTLED), ("good", _AV025_SETTLED)):
+        for name, body in cases.items():
+            (src / f"{prefix}_{name}.py").write_text(_AV025_PRELUDE + body, encoding="utf-8")
+    (src / "good_cross_module.py").write_text(
+        "import asyncio\nfrom good_done_check import join\n\n"
+        "async def f(t: asyncio.Task):\n    t.cancel()\n    await join(t)\n",
+        encoding="utf-8",
+    )
+    config = AsyncVetConfig(select=("AV025",), use_cache=True, cache_dir=str(tmp_path / "cache"))
+    cold, warm = (analyze_paths([src], config=config, root=src).diagnostics for _ in range(2))
+    assert cold == warm
+    assert {d.location.file.stem for d in cold} == {f"bad_{name}" for name in _AV025_UNSETTLED}
 
 
 # ---------------------------------------------------------------------------
