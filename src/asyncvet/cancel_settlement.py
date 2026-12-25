@@ -46,6 +46,20 @@ _CONTAINER_TYPES = frozenset(
 )
 _LIBRARIES = ("asyncio", "anyio", "trio")
 _NO_NAMES: Names = frozenset()
+_RAISED = frozenset({"CancelledError", "Exception"})
+# Separate aliases in independent branches multiply. The search gives up when it needs more
+# alternatives, or more states before one event, than this.
+_MAX_ALTERNATIVES = 64
+
+
+class _TooManyAlternatives(Exception):
+    """The alias combinations in a function exceed `_MAX_ALTERNATIVES`."""
+
+
+def _capped(held: Held) -> Held:
+    if len(held) > _MAX_ALTERNATIVES:
+        raise _TooManyAlternatives
+    return held
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,7 +87,16 @@ class _State:
         for name in names:
             rest = names - {name}
             out.update(rest | alt for holder, alt in self.holders if holder == name)
-        return frozenset(out)
+        return _capped(frozenset(out))
+
+
+@dataclass(frozen=True, slots=True)
+class _Frame:
+    """A construct that an exception passes on its way out of a statement."""
+
+    kind: str
+    catches: tuple[ast.expr | None, ...] = ()
+    exit_block: int | None = None
 
 
 @dataclass(slots=True)
@@ -83,6 +106,8 @@ class _Graph:
     mod: ModuleInfo
     cfg: ControlFlowGraph
     finals: dict[int, list[ast.stmt]]
+    frames: dict[int, tuple[_Frame, ...]]
+    captured_names: Names
     outer_names: Names
     group_vars: Names
     settled_seen: bool = False
@@ -152,19 +177,38 @@ def _names_in(expr: ast.AST) -> Names:
         same = isinstance(expr.elt, ast.Name) and _target_names(expr.elt) == _target_names(
             gen.target
         )
-        only_done_skipped = all(
-            isinstance(test, ast.UnaryOp)
-            and isinstance(test.op, ast.Not)
-            and _method(test.operand) == "done"
-            for test in gen.ifs
-        )
-        return _names_in(gen.iter) if same and only_done_skipped else _NO_NAMES
+        keeps_running = all(_keeps_running(test, _target_names(gen.target)) for test in gen.ifs)
+        return _names_in(gen.iter) if same and keeps_running else _NO_NAMES
     if isinstance(expr, ast.Call):
         if isinstance(expr.func, ast.Attribute) and expr.func.attr in {"copy", "items", "values"}:
             return _names_in(expr.func.value)
         if isinstance(expr.func, ast.Name) and expr.func.id in _COPY_CALLS and expr.args:
             return _names_in(expr.args[0])
+        if (
+            isinstance(expr.func, ast.Name)
+            and expr.func.id == "filter"
+            and len(expr.args) == 2
+            and isinstance(expr.args[0], ast.Constant)
+            and expr.args[0].value is None
+        ):
+            return _names_in(expr.args[1])
     return _NO_NAMES
+
+
+def _keeps_running(test: ast.expr, element: Names) -> bool:
+    """Return whether a comprehension filter drops only finished tasks and `None`."""
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        return all(_keeps_running(value, element) for value in test.values)
+    if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+        return _method(test.operand) == "done"
+    if isinstance(test, ast.Compare):
+        return (
+            _target_names(test.left) == element
+            and isinstance(test.ops[0], ast.IsNot)
+            and isinstance(test.comparators[0], ast.Constant)
+            and test.comparators[0].value is None
+        )
+    return isinstance(test, ast.Name) and _target_names(test) == element
 
 
 def _method(expr: ast.AST) -> str:
@@ -243,6 +287,83 @@ def _kill_facts(facts: frozenset[Fact], names: Names) -> frozenset[Fact]:
     return frozenset(fact for fact in facts if not _fact_names(fact[0]) & names)
 
 
+def _caught(kind: ast.expr | None) -> tuple[Names, Names]:
+    """Return which of `_RAISED` an exception type may catch, and which it always catches."""
+    if kind is None:
+        return _RAISED, _RAISED
+    if isinstance(kind, ast.Tuple):
+        parts = [_caught(elt) for elt in kind.elts]
+        return _NO_NAMES.union(*(m for m, _ in parts)), _NO_NAMES.union(*(a for _, a in parts))
+    name = (expr_to_dotted(kind) or "").rpartition(".")[2]
+    if name == "BaseException":
+        return _RAISED, _RAISED
+    if name in _RAISED:
+        return frozenset({name}), frozenset({name})
+    return frozenset({"Exception"}), _NO_NAMES
+
+
+def _exception_frames(
+    body: list[ast.stmt], cfg: ControlFlowGraph, mod: ModuleInfo
+) -> dict[int, tuple[_Frame, ...]]:
+    """Map each node to the constructs around it that an exception meets, outermost first."""
+    exits = {
+        id(block.events[0][1]): bid
+        for bid, block in cfg.blocks.items()
+        if block.label == "with_exit" and block.events
+    }
+    frames: dict[int, tuple[_Frame, ...]] = {}
+    stack: list[tuple[ast.AST, tuple[_Frame, ...]]] = [(stmt, ()) for stmt in body]
+    while stack:
+        node, around = stack.pop()
+        if isinstance(node, _NESTED_SCOPES):
+            continue
+        frames[id(node)] = around
+        if isinstance(node, (ast.Try, ast.TryStar)):
+            stack.extend((stmt, around) for stmt in node.finalbody)
+            if node.finalbody:
+                around = (*around, _Frame("finally"))
+            stack.extend((sub, around) for sub in (*node.handlers, *node.orelse))
+            if node.handlers:
+                around = (*around, _Frame("except", tuple(h.type for h in node.handlers)))
+            stack.extend((stmt, around) for stmt in node.body)
+        elif isinstance(node, ast.With):
+            stack.extend((item, around) for item in node.items)
+            for item in node.items:
+                call = item.context_expr
+                if isinstance(call, ast.Call) and _resolve(call.func, mod) == "contextlib.suppress":
+                    around = (*around, _Frame("suppress", tuple(call.args), exits.get(id(node))))
+            stack.extend((stmt, around) for stmt in node.body)
+        else:
+            stack.extend((child, around) for child in ast.iter_child_nodes(node))
+    return frames
+
+
+def _raise_targets(graph: _Graph, bid: int, node: ast.AST) -> list[int]:
+    """Return the blocks that continue after *node* raises and the exception is caught."""
+    remaining = _RAISED
+    types: set[int] = set()
+    bare = through_finally = False
+    targets: list[int] = []
+    for frame in reversed(graph.frames.get(id(node), ())):
+        through_finally |= frame.kind == "finally"
+        for kind in frame.catches:
+            may, always = _caught(kind)
+            if may & remaining:
+                if frame.kind == "except":
+                    types.add(id(kind))
+                    bare |= kind is None
+                elif frame.exit_block is not None and not through_finally:
+                    targets.append(frame.exit_block)
+            remaining -= always
+    for succ in graph.cfg.blocks[bid].succs:
+        if (bid, succ) in graph.cfg.exc_edges:
+            events = graph.cfg.blocks[succ].events
+            typed = bool(events) and events[0][0] == "except_type"
+            if id(events[0][1]) in types if typed else bare:
+                targets.append(succ)
+    return targets
+
+
 def is_container_annotation(annotation: ast.AST) -> bool:
     """Return whether *annotation* is a collection that contains `Task`."""
     if isinstance(annotation, ast.BinOp):
@@ -280,6 +401,7 @@ class CancelSettlement:
         self.declared_tasks = declared_tasks
         self.declared_containers = declared_containers
         self._active_loops: set[int] = set()
+        self._drained: dict[tuple[int, frozenset[int]], Names] = {}
         self._joins: dict[tuple[str, str], bool] = {}
         self.graph = self._graph(fn, node, mod)
 
@@ -287,12 +409,17 @@ class CancelSettlement:
         self, fn: FunctionInfo, node: ast.AsyncFunctionDef | ast.FunctionDef, mod: ModuleInfo
     ) -> _Graph:
         args = node.args
-        outer = {arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
+        params = {arg.arg for arg in (*args.posonlyargs, *args.args, *args.kwonlyargs)}
+        captured: set[str] = set()
         finals: dict[int, list[ast.stmt]] = {}
         groups: set[str] = set()
+        read: set[str] = set()
+        bound: set[str] = set()
         for sub in _own_nodes(*node.body):
-            if isinstance(sub, (ast.Global, ast.Nonlocal)):
-                outer.update(sub.names)
+            if isinstance(sub, ast.Name):
+                (read if isinstance(sub.ctx, ast.Load) else bound).add(sub.id)
+            elif isinstance(sub, (ast.Global, ast.Nonlocal)):
+                captured.update(sub.names)
             elif isinstance(sub, ast.AsyncWith):
                 for item in sub.items:
                     if (
@@ -305,7 +432,20 @@ class CancelSettlement:
                 for raised in _own_nodes(*sub.body, *sub.handlers, *sub.orelse):
                     if isinstance(raised, ast.Raise):
                         finals.setdefault(id(raised), []).extend(sub.finalbody)
-        return _Graph(fn, node, mod, build_cfg(node), finals, frozenset(outer), frozenset(groups))
+        captured |= read - bound - params
+        cfg = build_cfg(node)
+        frames = _exception_frames(node.body, cfg, mod)
+        return _Graph(
+            fn=fn,
+            node=node,
+            mod=mod,
+            cfg=cfg,
+            finals=finals,
+            frames=frames,
+            captured_names=frozenset(captured),
+            outer_names=frozenset(params | captured),
+            group_vars=frozenset(groups),
+        )
 
     # -- Awaited expressions --------------------------------------------------------------
 
@@ -389,9 +529,12 @@ class CancelSettlement:
             if fn.node is not None:
                 graph = self._graph(fn, fn.node, mod)
                 start = (graph.cfg.entry_id, 0)
-                self._joins[key] = not self._escapes(
-                    graph, start, frozenset({frozenset({param})}), frozenset()
-                )
+                try:
+                    self._joins[key] = not self._escapes(
+                        graph, start, frozenset({frozenset({param})}), frozenset()
+                    )
+                except _TooManyAlternatives:
+                    self._joins[key] = True
         return self._joins[key]
 
     # -- Statement effects ----------------------------------------------------------------
@@ -484,7 +627,7 @@ class CancelSettlement:
     @staticmethod
     def _insert(held: Held, owner: Names, added: Names) -> Held:
         extra = {(alt - added) | owner for alt in held if alt & added}
-        return held | extra
+        return _capped(held | extra)
 
     @staticmethod
     def _alias(held: Held, source: Names, holder: Names, bound: Names) -> Held:
@@ -492,7 +635,7 @@ class CancelSettlement:
         if len(holder) == 1:
             extra = {(alt - source, holder) for alt in held if alt & source}
         kept = {alt for alt in held if not alt & bound}
-        return frozenset(kept | {rest | name for rest, name in extra if not rest & bound})
+        return _capped(frozenset(kept | {rest | name for rest, name in extra if not rest & bound}))
 
     def _bound_names(self, kind: str, node: ast.AST) -> Names:
         names: Names = _NO_NAMES
@@ -534,7 +677,7 @@ class CancelSettlement:
         return impossible[0], impossible[1]
 
     def _loop_settles(self, graph: _Graph, bid: int, loop: ast.For | ast.AsyncFor) -> Names:
-        """Return the container names whose tasks are all settled by the body of *loop*."""
+        """Return the container names whose tasks are settled once *loop* is exhausted."""
         iterable: ast.expr = loop.iter
         if (
             isinstance(iterable, ast.Call)
@@ -554,11 +697,18 @@ class CancelSettlement:
             return _NO_NAMES
         if id(loop) in self._active_loops:
             return _NO_NAMES
-        self._active_loops.add(id(loop))
-        body = graph.cfg.blocks[bid].succs[0]
-        escapes = self._escapes(graph, (body, 0), frozenset({element}), frozenset(), stop=loop)
-        self._active_loops.discard(id(loop))
-        return _NO_NAMES if escapes else names
+        key = (id(loop), frozenset(self._active_loops))
+        if key not in self._drained:
+            self._active_loops.add(id(loop))
+            body = graph.cfg.blocks[bid].succs[0]
+            try:
+                escapes = self._escapes(
+                    graph, (body, 0), frozenset({element}), frozenset(), stop=loop
+                )
+            finally:
+                self._active_loops.discard(id(loop))
+            self._drained[key] = _NO_NAMES if escapes else names
+        return self._drained[key]
 
     def _escapes(
         self,
@@ -572,36 +722,42 @@ class CancelSettlement:
         """Return whether a path from *start* leaves the function, or reaches *stop*, unsettled."""
         cfg = graph.cfg
         work = [(*start, held, facts)]
-        visited = set(work)
+        visited = {start: [(held, facts)]}
+        escaped = False
 
         def _push(bid: int, pos: int, new: Held, known: frozenset[Fact]) -> None:
-            state = (bid, pos, new, known)
-            if state not in visited:
-                visited.add(state)
-                work.append(state)
+            seen = visited.setdefault((bid, pos), [])
+            # Fewer alternatives and fewer facts only make it easier to escape.
+            if any(old <= new and fewer <= known for old, fewer in seen):
+                return
+            seen.append((new, known))
+            work.append((bid, pos, new, known))
 
-        escaped = False
         while work and not (escaped and graph.settled_seen):
             bid, pos, held, facts = work.pop()
+            if len(visited[bid, pos]) > _MAX_ALTERNATIVES:
+                if escaped:
+                    break
+                raise _TooManyAlternatives
             block = cfg.blocks[bid]
             if bid == cfg.exit_id:
                 escaped = True
                 continue
             normal = [succ for succ in block.succs if (bid, succ) not in cfg.exc_edges]
-            handlers = [succ for succ in block.succs if (bid, succ) in cfg.exc_edges]
             closed = (False, False)
+            drained = _NO_NAMES
             if pos < len(block.events):
                 kind, node = block.events[pos]
                 if node is stop:
                     escaped = True
                     continue
-                after = self._step(graph, bid, kind, node, held)
+                after = self._step(graph, kind, node, held)
                 if after is None:
                     graph.settled_seen = True
                     continue
                 roots = _event_roots(kind, node)
                 if any(isinstance(sub, ast.Await) for sub in _own_nodes(*roots)):
-                    for succ in handlers:
+                    for succ in _raise_targets(graph, bid, node):
                         _push(succ, 0, held, facts)
                 if not after:
                     escaped = True
@@ -615,7 +771,7 @@ class CancelSettlement:
                             if isinstance(sub, ast.Await)
                         )
                     )
-                    for succ in block.succs:
+                    for succ in _raise_targets(graph, bid, node) or block.succs:
                         _push(succ, 0, after, facts)
                     if not block.succs and _reduce(after, settled) is not None:
                         escaped = True
@@ -624,18 +780,22 @@ class CancelSettlement:
                 test = node.test if isinstance(node, ast.While) else node
                 if kind in {"if_test", "loop_head"} and isinstance(test, ast.expr):
                     closed = self._edges(test, after, facts)
+                if kind == "loop_head" and isinstance(node, (ast.For, ast.AsyncFor)):
+                    drained = self._loop_settles(graph, bid, node)
                 held = after
                 if pos + 1 < len(block.events):
                     _push(bid, pos + 1, held, facts)
                     continue
             for idx, succ in enumerate(normal):
-                if idx > 1 or not closed[idx]:
-                    _push(succ, 0, held, facts)
+                # Leaving the loop early, or by an exception, does not settle the other tasks.
+                rest = _reduce(held, drained) if idx == 1 else held
+                if rest is not None and (idx > 1 or not closed[idx]):
+                    _push(succ, 0, rest, facts)
                 else:
                     graph.settled_seen = True
         return escaped
 
-    def _step(self, graph: _Graph, bid: int, kind: str, node: ast.AST, held: Held) -> Held | None:
+    def _step(self, graph: _Graph, kind: str, node: ast.AST, held: Held) -> Held | None:
         """Apply one event to *held*. Return None when it settles the obligation."""
         if kind == "with_exit" and isinstance(node, ast.AsyncWith):
             owners = _NO_NAMES.union(
@@ -643,11 +803,8 @@ class CancelSettlement:
             )
             return _reduce(held, owners)
         if kind == "loop_head" and isinstance(node, (ast.For, ast.AsyncFor)):
-            reduced = _reduce(held, self._loop_settles(graph, bid, node))
-            if reduced is None:
-                return None
             bound = _target_names(node.target)
-            return frozenset(alt for alt in reduced if not alt & bound)
+            return frozenset(alt for alt in held if not alt & bound)
         for root in _event_roots(kind, node):
             settled = self._handed_off(root, graph).union(
                 *(
@@ -819,7 +976,7 @@ class CancelSettlement:
                             and _resolve(sub.value.func, self.graph.mod) == "asyncio.wait_for"
                         ),
                     )
-                    for succ in handlers:
+                    for succ in _raise_targets(self.graph, bid, node):
                         _flow(succ, replace(state, done=state.done | direct))
                 state = self._transfer(state, kind, node)
                 test = node.test if isinstance(node, ast.While) else node
@@ -871,7 +1028,11 @@ class CancelSettlement:
     def unsettled(self) -> list[CancelledTask]:
         """Return the `cancel()` calls that leave a task unsettled on some path."""
         found: dict[int, CancelledTask] = {}
-        for (bid, pos), state in self._states().items():
+        try:
+            states = self._states()
+        except _TooManyAlternatives:
+            return []
+        for (bid, pos), state in states.items():
             kind, node = self.graph.cfg.blocks[bid].events[pos]
             for call, name, iterable in self._cancels(kind, node):
                 names = _names_in(iterable) if iterable is not None else frozenset({name})
@@ -879,6 +1040,15 @@ class CancelSettlement:
                 if not names or not names <= known or names <= state.done:
                     continue
                 self.graph.settled_seen = False
-                if self._escapes(self.graph, (bid, pos), state.held(names), state.facts):
+                # The enclosing scope owns the tasks of a collection that it shares.
+                shared = self.graph.captured_names & state.containers
+                try:
+                    held = state.held(names)
+                    if any(alt <= shared for alt in held):
+                        continue
+                    escapes = self._escapes(self.graph, (bid, pos), held, state.facts)
+                except _TooManyAlternatives:
+                    continue
+                if escapes:
                     found[id(call)] = CancelledTask(call, name, self.graph.settled_seen)
         return list(found.values())

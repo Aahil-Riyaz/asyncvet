@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import time
 from pathlib import Path
 
 import pytest
@@ -587,6 +588,90 @@ async def f(tasks: list[asyncio.Task[None]]):
     tasks.clear()
     await asyncio.gather(*tasks)
 """,
+    "drain_loop_returns_early": """
+async def f():
+    tasks = [asyncio.create_task(work()) for _ in range(3)]
+    for t in tasks:
+        t.cancel()  # BAD
+    for t in tasks:
+        r = await t
+        if r:
+            return r
+""",
+    "drain_loop_breaks": """
+async def f():
+    tasks = [asyncio.create_task(work()) for _ in range(3)]
+    for t in tasks:
+        t.cancel()  # BAD
+    for t in tasks:
+        await t
+        break
+""",
+    "suppress_around_drain_loop": """
+async def f():
+    tasks = [asyncio.create_task(work()) for _ in range(3)]
+    for t in tasks:
+        t.cancel()  # BAD
+    with contextlib.suppress(asyncio.CancelledError):
+        for t in tasks:
+            await t
+""",
+    "try_around_drain_loop": """
+async def f():
+    tasks = [asyncio.create_task(work()) for _ in range(3)]
+    for t in tasks:
+        t.cancel()  # BAD
+    try:
+        for t in tasks:
+            await t
+    except asyncio.CancelledError:
+        pass
+""",
+    "suppressed_await_raises_first": """
+async def f(t: asyncio.Task):
+    t.cancel()  # BAD
+    with contextlib.suppress(Exception):
+        await work()
+        await t
+""",
+    "suppressed_await_before_cancel": """
+async def f(t: asyncio.Task):
+    with contextlib.suppress(Exception):
+        await work()
+        await t
+    t.cancel()  # BAD
+""",
+    "removed_from_enclosing_collection": """
+async def f():
+    running = []
+
+    async def restart():
+        task = asyncio.create_task(work())
+        running.append(task)
+        running.remove(task)
+        task.cancel()  # BAD
+
+    await restart()
+    await asyncio.gather(*running)
+""",
+    "inner_handler_lets_errors_out": """
+async def f(tasks: list[asyncio.Task[None]]):
+    for t in tasks:
+        t.cancel()  # BAD
+    try:
+        for t in tasks:
+            try:
+                await t
+            except asyncio.CancelledError:
+                pass
+    except Exception:
+        return None
+""",
+    "filter_with_unknown_predicate": """
+async def f(t: asyncio.Task, wanted):
+    t.cancel()  # BAD
+    await asyncio.gather(*filter(wanted, [t]))
+""",
     "return_other_value": """
 async def f(t: asyncio.Task):
     t.cancel()  # BAD
@@ -782,6 +867,93 @@ async def f():
         await work()
         t.cancel()
 """,
+    "drain_loop_with_inner_suppress": """
+async def f(tasks: list[asyncio.Task[None]]):
+    for t in tasks:
+        t.cancel()
+    for t in tasks:
+        with contextlib.suppress(asyncio.CancelledError):
+            await t
+    return len(tasks)
+""",
+    "collection_of_enclosing_function": """
+async def f(n):
+    running = []
+
+    async def spawn():
+        task = asyncio.create_task(work())
+        running.append(task)
+        for t in running:
+            if t is not task:
+                t.cancel()
+
+    for _ in range(n):
+        await spawn()
+    await asyncio.gather(*running, return_exceptions=True)
+""",
+    "inner_handler_catches_everything": """
+async def f(tasks: list[asyncio.Task[None]]):
+    for t in tasks:
+        t.cancel()
+    try:
+        for t in tasks:
+            try:
+                await t
+            except (asyncio.CancelledError, Exception):
+                pass
+    except Exception:
+        return None
+""",
+    "finally_inside_suppress": """
+async def f(t: asyncio.Task):
+    t.cancel()
+    with contextlib.suppress(Exception):
+        try:
+            await work()
+        finally:
+            await t
+""",
+    "broken_drain_then_gather": """
+async def f(tasks: list[asyncio.Task[None]]):
+    for t in tasks:
+        t.cancel()
+    for t in tasks:
+        if await t:
+            break
+    await asyncio.gather(*tasks, return_exceptions=True)
+""",
+    "optional_tasks_filtered": """
+async def f(x, y):
+    a = b = None
+    if x:
+        a = asyncio.create_task(work())
+    if y:
+        b = asyncio.create_task(work())
+    if a:
+        a.cancel()
+    if b:
+        b.cancel()
+    await asyncio.gather(*filter(None, [a, b]), return_exceptions=True)
+""",
+    "optional_tasks_in_generator": """
+async def f(x, y):
+    a = b = None
+    if x:
+        a = asyncio.create_task(work())
+    if y:
+        b = asyncio.create_task(work())
+    for t in (a, b):
+        if t:
+            t.cancel()
+    await asyncio.gather(*(t for t in (a, b) if t), return_exceptions=True)
+""",
+    "optional_tasks_not_none": """
+async def f(a: asyncio.Task | None, b: asyncio.Task | None):
+    for t in (a, b):
+        if t is not None:
+            t.cancel()
+    await asyncio.gather(*[t for t in (a, b) if t is not None])
+""",
     "not_a_task_any_more": """
 async def f(loop):
     t = asyncio.create_task(work())
@@ -804,6 +976,34 @@ def test_av025_flags_paths_that_leave_the_task_unsettled(tmp_path: Path, name: s
 def test_av025_accepts_settlement_on_every_path(tmp_path: Path, name: str) -> None:
     code = _AV025_PRELUDE + _AV025_SETTLED[name]
     assert _eval(tmp_path, code, rule_id="AV025") == []
+
+
+@pytest.mark.parametrize("last", ["await t", "pass"])
+def test_av025_path_search_is_bounded(tmp_path: Path, last: str) -> None:
+    branches = "".join(
+        f"    if c.x{i}:\n        a{i} = t\n    else:\n        b{i} = t\n" for i in range(24)
+    )
+    names = ", ".join(f"n{i}" for i in range(24))
+    aliases = "".join(f"    m{i} = n{i}\n" for i in range(24))
+    code = (
+        f"{_AV025_PRELUDE}\nasync def f(c, t: asyncio.Task):\n    t.cancel()\n{branches}"
+        f"    {last}\n\nasync def g({names}):\n"
+        + "".join(f"    n{i} = asyncio.create_task(work())\n" for i in range(24))
+        + f"    tasks = [{names}]\n{aliases}    for t in tasks:\n        t.cancel()\n"
+        "    await asyncio.gather(*tasks)\n"
+    )
+    started = time.perf_counter()
+    diags = _eval(tmp_path, code, rule_id="AV025")
+    assert time.perf_counter() - started < 10
+    functions = [d.enclosing_qualname.rpartition(".")[2] for d in diags]
+    assert functions == ([] if last == "await t" else ["f"])
+
+
+def test_av025_optional_aliases_do_not_multiply_paths(tmp_path: Path) -> None:
+    branches = "".join(f"    if c.x{i}:\n        a{i} = t\n" for i in range(40))
+    code = f"{_AV025_PRELUDE}\nasync def f(c, t: asyncio.Task):\n    t.cancel()\n{branches}"
+    assert len(_eval(tmp_path, code, rule_id="AV025")) == 1
+    assert _eval(tmp_path, code + "    await t\n", rule_id="AV025") == []
 
 
 def test_av025_cold_and_warm_cache_agree(tmp_path: Path) -> None:
