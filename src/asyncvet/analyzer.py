@@ -43,6 +43,7 @@ from asyncvet.indexer import (
     save_uncached_modules_to_cache,
 )
 from asyncvet.lock_and_fanout_rules import evaluate_v070
+from asyncvet.loop_fanout import LoopFanoutProver, is_fixed_size_iter
 from asyncvet.models import (
     AnalysisReport,
     CallHop,
@@ -1455,41 +1456,6 @@ def _is_small_constant_loop_iter(it: ast.AST) -> bool:
     return False
 
 
-def _scope_has_async_limiter_ast(fn_node: ast.AST) -> bool:
-    """Return True if *fn_node*'s own scope instantiates/references a Semaphore/CapacityLimiter."""
-    for sub in _walk_own_scope(fn_node):
-        if isinstance(sub, ast.Call):
-            dotted = expr_to_dotted(sub.func) or ""
-            tail = dotted.rsplit(".", maxsplit=1)[-1]
-            if (
-                tail in {"Semaphore", "BoundedSemaphore", "CapacityLimiter"}
-                and "threading" not in dotted
-            ):
-                return True
-        elif isinstance(sub, ast.Name) and sub.id.endswith(
-            ("Semaphore", "BoundedSemaphore", "CapacityLimiter")
-        ):
-            return True
-    return False
-
-
-def _loop_drains_tasks_in_body(loop_node: ast.For | ast.AsyncFor, mod: ModuleInfo) -> bool:
-    """Return True when the loop body visibly awaits or batch-drains queued tasks."""
-    for sub in _walk_own_scope(loop_node):
-        if isinstance(sub, ast.Call):
-            dotted = expr_to_dotted(sub.func)
-            if dotted:
-                resolved = _resolve_dotted_in_mod(dotted, mod)
-                if resolved in _ASYNC_TASK_CONSUMERS:
-                    return True
-            if isinstance(sub.func, ast.Name) and sub.func.id == "len" and len(sub.args) == 1:
-                return True
-        elif isinstance(sub, ast.Await) and isinstance(sub.value, ast.Name):
-            # Per-iteration `t = ...; await t` bounds concurrency to 1.
-            return True
-    return False
-
-
 def _check_loop_task_fanout_av014(
     diagnostics: list[Diagnostic],
     mod: ModuleInfo,
@@ -1502,14 +1468,12 @@ def _check_loop_task_fanout_av014(
     on_suppressed: Callable[[ModuleInfo, int, str], None] | None = None,
 ) -> None:
     """Detect `AV014` unbounded `TaskGroup.create_task` / `create_task` loop fan-out."""
-    if not fn.is_async or _has_async_limiter_for_fn(mod, fn):
+    if not fn.is_async:
         return
     has_spawn_call = any(
         cs.callee_raw.endswith(("create_task", "ensure_future", "start_soon")) for cs in fn.calls
     )
     if not has_spawn_call or not _ensure_module_ast_loaded(mod) or fn.node is None:
-        return
-    if _scope_has_async_limiter_ast(fn.node):
         return
 
     tg_vars: set[str] = {name for name, typ in fn.local_types.items() if _is_task_group_type(typ)}
@@ -1534,107 +1498,79 @@ def _check_loop_task_fanout_av014(
                     ):
                         nursery_vars.add(item.optional_vars.id)
 
-    calls_by_pos: dict[tuple[int, int], CallSite] = {(cs.line, cs.col): cs for cs in fn.calls}
     av014_explicitly_selected = "AV014" in {r.upper() for r in config.select}
+    prover = LoopFanoutProver(fn, mod, index, _ensure_module_ast_loaded)
+    fn_node = fn.node
 
-    def _target_has_limiter(call: ast.Call) -> bool:
-        if not call.args:
-            return False
-        arg0 = call.args[0]
-        if isinstance(arg0, ast.Call):
-            cs = calls_by_pos.get((arg0.lineno, arg0.col_offset + 1))
-            if cs is not None:
-                return any(t.has_async_limiter for t in resolve_project_callees(cs, index))
-        elif isinstance(arg0, (ast.Name, ast.Attribute)):
-            raw_arg = expr_to_dotted(arg0)
-            if raw_arg:
-                res_arg = _resolve_dotted_in_mod(raw_arg, mod)
-                for cand in (res_arg, raw_arg, f"{mod.module_name}.{raw_arg}"):
-                    tfn = index.functions.get(cand)
-                    if tfn is not None and tfn.has_async_limiter:
-                        return True
-        return False
+    def _loop_calls(
+        node: ast.AST, loops: tuple[ast.For | ast.AsyncFor, ...]
+    ) -> Iterator[tuple[ast.Call, tuple[ast.For | ast.AsyncFor, ...]]]:
+        """Yield each call with the enclosing loops whose iteration count is not fixed."""
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return
+        if isinstance(node, ast.Call) and loops:
+            yield node, loops
+        body_loops = loops
+        if isinstance(node, (ast.For, ast.AsyncFor)) and not (
+            _is_small_constant_loop_iter(node.iter) or is_fixed_size_iter(node.iter, fn_node, mod)
+        ):
+            body_loops = (*loops, node)
+        for field_name, value in ast.iter_fields(node):
+            for child in value if isinstance(value, list) else [value]:
+                if isinstance(child, ast.AST):
+                    yield from _loop_calls(child, body_loops if field_name == "body" else loops)
 
-    def _walk_stmts(
-        stmts: Sequence[ast.stmt],
-        dynamic_loop: ast.For | ast.AsyncFor | None,
-    ) -> None:
-        for stmt in stmts:
-            if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+    for stmt in fn_node.body:
+        for inner, loops in _loop_calls(stmt, ()):
+            is_nursery_start = (
+                isinstance(inner.func, ast.Attribute)
+                and inner.func.attr == "start_soon"
+                and isinstance(inner.func.value, ast.Name)
+                and inner.func.value.id in nursery_vars
+            )
+            is_tg_create = (
+                isinstance(inner.func, ast.Attribute)
+                and inner.func.attr == "create_task"
+                and isinstance(inner.func.value, ast.Name)
+                and inner.func.value.id in tg_vars
+            )
+            is_create_task = is_tg_create or _is_create_task_call(inner, mod, fn, tg_vars)
+            if not (is_create_task or is_nursery_start):
                 continue
-            if isinstance(stmt, (ast.For, ast.AsyncFor)):
-                is_drained = _is_small_constant_loop_iter(stmt.iter) or _loop_drains_tasks_in_body(
-                    stmt, mod
-                )
-                next_loop = None if is_drained else stmt
-                effective_loop = next_loop if next_loop is not None else dynamic_loop
-                _walk_stmts(stmt.body, effective_loop)
-                _walk_stmts(stmt.orelse, dynamic_loop)
+            if (
+                not is_tg_create
+                and not is_nursery_start
+                and not av014_explicitly_selected
+                and fn.qualname in av006_av023_fns
+            ):
                 continue
-            if dynamic_loop is not None:
-                for inner in [stmt, *_walk_own_scope(stmt)]:
-                    if not isinstance(inner, ast.Call):
-                        continue
-                    is_nursery_start = (
-                        isinstance(inner.func, ast.Attribute)
-                        and inner.func.attr == "start_soon"
-                        and isinstance(inner.func.value, ast.Name)
-                        and inner.func.value.id in nursery_vars
-                    )
-                    is_tg_create = (
-                        isinstance(inner.func, ast.Attribute)
-                        and inner.func.attr == "create_task"
-                        and isinstance(inner.func.value, ast.Name)
-                        and inner.func.value.id in tg_vars
-                    )
-                    is_create_task = is_tg_create or _is_create_task_call(inner, mod, fn, tg_vars)
-                    if not (is_create_task or is_nursery_start):
-                        continue
-                    if (
-                        not is_tg_create
-                        and not is_nursery_start
-                        and not av014_explicitly_selected
-                        and fn.qualname in av006_av023_fns
-                    ):
-                        continue
-                    if _target_has_limiter(inner):
-                        continue
-                    raw = expr_to_dotted(inner.func) or "create_task"
-                    expr = extract_snippet(mod.lines, inner, f"{raw}(...)")
-                    _emit(
-                        diagnostics,
-                        rule_id="AV014",
-                        mod=mod,
-                        line=inner.lineno,
-                        col=inner.col_offset + 1,
-                        end_line=getattr(inner, "end_lineno", None),
-                        end_col=getattr(inner, "end_col_offset", None),
-                        message=(
-                            f"Unbounded loop task fan-out via `{raw}` in `{fn.name}` without "
-                            "a `Semaphore` or `CapacityLimiter`"
-                        ),
-                        symbol=raw,
-                        suggestion=(
-                            "Guard loop-spawned tasks with `asyncio.Semaphore` / "
-                            "`anyio.CapacityLimiter`, or drain tasks in fixed batches."
-                        ),
-                        expression=expr,
-                        config=config,
-                        enclosing_qualname=fn.qualname,
-                        occ_tracker=occ_tracker,
-                        on_suppressed=on_suppressed,
-                    )
-            else:
-                for child_field in ("body", "orelse", "finalbody"):
-                    child_stmts = getattr(stmt, child_field, None)
-                    if isinstance(child_stmts, list):
-                        _walk_stmts(child_stmts, None)
-                for h in getattr(stmt, "handlers", ()):
-                    _walk_stmts(h.body, None)
-                for case in getattr(stmt, "cases", ()):
-                    _walk_stmts(case.body, None)
-
-    _walk_stmts(fn.node.body, None)
+            if all(prover.is_bounded(inner, loop) for loop in loops):
+                continue
+            raw = expr_to_dotted(inner.func) or "create_task"
+            expr = extract_snippet(mod.lines, inner, f"{raw}(...)")
+            _emit(
+                diagnostics,
+                rule_id="AV014",
+                mod=mod,
+                line=inner.lineno,
+                col=inner.col_offset + 1,
+                end_line=getattr(inner, "end_lineno", None),
+                end_col=getattr(inner, "end_col_offset", None),
+                message=(
+                    f"Unbounded loop task fan-out via `{raw}` in `{fn.name}` without "
+                    "a `Semaphore` or `CapacityLimiter`"
+                ),
+                symbol=raw,
+                suggestion=(
+                    "Guard loop-spawned tasks with `asyncio.Semaphore` / "
+                    "`anyio.CapacityLimiter`, or drain tasks in fixed batches."
+                ),
+                expression=expr,
+                config=config,
+                enclosing_qualname=fn.qualname,
+                occ_tracker=occ_tracker,
+                on_suppressed=on_suppressed,
+            )
 
 
 _ASYNC_RESOURCE_SUFFIXES: frozenset[str] = frozenset(
