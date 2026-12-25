@@ -478,7 +478,17 @@ class _CustomRuleVisitor(ast.NodeVisitor):
         if isinstance(expr, (ast.Name, ast.Attribute)):
             raw = expr_to_dotted(expr)
             if raw:
-                return _resolve_target(raw, self._bindings)
+                resolved = _resolve_target(raw, self._bindings)
+                if resolved:
+                    return resolved
+                # A function may construct a module-level class declared below it.
+                qualified = f"{self.module_info.module_name}.{raw}"
+                if (
+                    isinstance(value, ast.Call)
+                    and raw.partition(".")[0] not in self._bindings
+                    and qualified in self.module_info.classes
+                ):
+                    return qualified
         return None
 
     def _bind(self, target: ast.expr, value: str | None) -> None:
@@ -497,6 +507,14 @@ class _CustomRuleVisitor(ast.NodeVisitor):
         if node.value is not None:
             self.visit(node.value)
             self._bind(node.target, self._value_target(node.value))
+
+    def visit_AugAssign(self, node: ast.AugAssign) -> None:
+        # The right-hand side still sees the binding that the target replaces.
+        if not isinstance(node.target, ast.Name):
+            self.visit(node.target)
+        self.visit(node.value)
+        if isinstance(node.target, ast.Name):
+            self._bindings[node.target.id] = None
 
     def visit_NamedExpr(self, node: ast.NamedExpr) -> None:
         self.visit(node.value)
@@ -542,16 +560,25 @@ class _CustomRuleVisitor(ast.NodeVisitor):
 
     def visit_BoolOp(self, node: ast.BoolOp) -> None:
         self.visit(node.values[0])
-        before = self._bindings.copy()
+        exits: list[_Bindings] = []
         for value in node.values[1:]:
+            exits.append(self._bindings.copy())
             self.visit(value)
-            self._merge(before)
+        for bindings in exits:
+            self._merge(bindings)
 
     def visit_Match(self, node: ast.Match) -> None:
         self.visit(node.subject)
-        before = self._bindings.copy()
+        before = self._bindings
+        last = node.cases[-1]
+        exhaustive = (
+            last.guard is None
+            and isinstance(last.pattern, ast.MatchAs)
+            and last.pattern.pattern is None
+        )
+        exits: list[_Bindings] = [] if exhaustive else [before.copy()]
         for case in node.cases:
-            joined, self._bindings = self._bindings, before.copy()
+            self._bindings = before.copy()
             for pattern in ast.walk(case.pattern):
                 if isinstance(pattern, (ast.MatchAs, ast.MatchStar)) and pattern.name:
                     self._bindings[pattern.name] = None
@@ -560,8 +587,11 @@ class _CustomRuleVisitor(ast.NodeVisitor):
             if case.guard:
                 self.visit(case.guard)
             self._visit_all(case.body)
-            branch, self._bindings = self._bindings, joined
-            self._merge(branch)
+            exits.append(self._bindings)
+        self._bindings = before
+        before.update(exits[0])
+        for bindings in exits[1:]:
+            self._merge(bindings)
 
     def visit_For(self, node: ast.For | ast.AsyncFor | ast.While) -> None:
         self.visit(node.test if isinstance(node, ast.While) else node.iter)

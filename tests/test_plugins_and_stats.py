@@ -433,6 +433,73 @@ async def shadow(sdk):
         ]
 
 
+def test_custom_rules_augmented_assignment_reads_receiver_first(tmp_path: Path) -> None:
+    code = """\
+import internal_sdk as sdk
+async def handler():
+    client = sdk.Client()
+    client += client.query()
+    client.query()
+"""
+    assert _sdk_lines(tmp_path, code) == [4]
+
+
+def test_custom_rules_constructor_of_class_declared_below(tmp_path: Path) -> None:
+    code = """\
+async def real():
+    client = Client()
+    client.query()
+async def shadow(Client):
+    client = Client()
+    client.query()
+class Client:
+    def query(self):
+        pass
+"""
+    mod = next(iter(_index_single_source(tmp_path, code).modules.values()))
+    rule = CustomRuleSpec(
+        id="CORP002",
+        name="local-client-query",
+        severity=Severity.ERROR,
+        message="Blocking query",
+        calls=("Client.query",),
+    )
+    diags = evaluate_custom_rules(mod.tree, mod.rel_posix, mod, [rule])
+    assert [d.location.line for d in diags] == [3]
+
+
+def test_custom_rules_match_joins_only_reachable_paths(tmp_path: Path) -> None:
+    code = """\
+import internal_sdk as known
+async def exhaustive(sdk, flag):
+    match flag:
+        case True: sdk = known
+        case _: sdk = known
+    sdk.sync_fetch()
+async def disagreeing(sdk, flag):
+    match flag:
+        case True: sdk = known
+        case _: pass
+    sdk.sync_fetch()
+async def guarded(sdk, flag):
+    match flag:
+        case _ if flag: sdk = known
+    sdk.sync_fetch()
+"""
+    assert _sdk_lines(tmp_path, code) == [6]
+
+
+@pytest.mark.parametrize("op", ["and", "or"])
+def test_custom_rules_short_circuit_keeps_continuing_path(tmp_path: Path, op: str) -> None:
+    code = f"""\
+import internal_sdk as known
+async def handler(sdk, flag):
+    flag {op} (sdk := known) {op} sdk.sync_fetch()
+    sdk.sync_fetch()
+"""
+    assert _sdk_lines(tmp_path, code) == [3]
+
+
 def test_evaluate_custom_rules_scope_boundaries_and_async_only(tmp_path: Path) -> None:
     code = """\
 import internal_sdk as sdk
