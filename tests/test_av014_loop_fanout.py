@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -147,6 +148,55 @@ def _spawn_lines(source: str) -> list[int]:
 
 
 _UNBOUNDED = {
+    "shield_with_timeout": """
+async def f(items):
+    for item in items:
+        t = asyncio.create_task(work(item))  # BAD
+        try:
+            await asyncio.wait_for(asyncio.shield(t), 0.01)
+        except TimeoutError:
+            pass
+""",
+    "wait_with_outer_timeout": """
+async def f(items):
+    tasks = []
+    for item in items:
+        tasks.append(asyncio.create_task(work(item)))  # BAD
+        try:
+            await asyncio.wait_for(asyncio.wait(tasks), timeout=0.01)
+        except TimeoutError:
+            pass
+""",
+    "slice_grows": """
+async def f(items):
+    batch = items[:10]
+    batch.extend(items)
+    for item in batch:
+        asyncio.create_task(work(item))  # BAD
+""",
+    "slice_only_on_some_paths": """
+async def f(items, short):
+    if short:
+        items = items[:10]
+    for item in items:
+        asyncio.create_task(work(item))  # BAD
+""",
+    "slice_without_drain_in_outer_loop": """
+async def f(items):
+    for i in range(0, len(items), 10):
+        batch = items[i : i + 10]
+        for item in batch:
+            asyncio.create_task(work(item))  # BAD
+""",
+    "limiter_parameter_without_type": """
+async def f(items, sem):
+    async def one(item):
+        async with sem:
+            await work(item)
+
+    for item in items:
+        asyncio.create_task(one(item))  # BAD
+""",
     "unrelated_len": """
 async def f(items):
     async with asyncio.TaskGroup() as tg:
@@ -324,6 +374,47 @@ async def f(groups):
 }
 
 _BOUNDED = {
+    "shield_without_timeout": """
+async def f(items):
+    for item in items:
+        t = asyncio.create_task(work(item))
+        await asyncio.wait_for(asyncio.shield(t), None)
+""",
+    "timeout_cancels_task": """
+async def f(items):
+    for item in items:
+        t = asyncio.create_task(work(item))
+        try:
+            await asyncio.wait_for(t, 0.01)
+        except TimeoutError:
+            pass
+""",
+    "named_slice": """
+async def f(items):
+    for i in range(0, len(items), 10):
+        batch = items[i : i + 10]
+        async with asyncio.TaskGroup() as tg:
+            for item in batch:
+                tg.create_task(work(item))
+""",
+    "named_slice_gathered": """
+async def f(items):
+    for i in range(0, len(items), 10):
+        batch = items[i : i + 10]
+        tasks = []
+        for item in batch:
+            tasks.append(asyncio.create_task(work(item)))
+        await asyncio.gather(*tasks)
+""",
+    "limiter_parameter_with_type": """
+async def f(items, sem: asyncio.Semaphore):
+    async def one(item):
+        async with sem:
+            await work(item)
+
+    for item in items:
+        asyncio.create_task(one(item))
+""",
     "direct_await": """
 async def f(items):
     for item in items:
@@ -540,6 +631,26 @@ def test_av014_accepts_proven_bounds(
 ) -> None:
     config = AsyncVetConfig(select=("AV014",))
     assert _flagged_lines(analyze_source(_PRELUDE + _BOUNDED[name], config=config)) == []
+
+
+@pytest.mark.parametrize("both", [False, True])
+def test_av014_path_search_is_bounded(
+    both: bool, analyze_source: Callable[..., AnalysisReport]
+) -> None:
+    branches = "".join(
+        f"        if c.x{i}:\n            a{i} = t\n"
+        + (f"        else:\n            b{i} = t\n" if both else "")
+        for i in range(24)
+    )
+    head = "async def {}(c, items):\n    for i in items:\n        t = asyncio.create_task(work(i))"
+    source = (
+        f"{_PRELUDE}\n{head.format('good')}\n{branches}        await t\n"
+        f"\n{head.format('bad')}  # BAD\n{branches}"
+    )
+    started = time.perf_counter()
+    report = analyze_source(source, config=AsyncVetConfig(select=("AV014",)))
+    assert time.perf_counter() - started < 10
+    assert _flagged_lines(report) == _spawn_lines(source)
 
 
 def test_av014_cold_and_warm_cache_agree(tmp_path: Path) -> None:

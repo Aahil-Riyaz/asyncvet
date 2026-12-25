@@ -28,10 +28,13 @@ _ADD_METHODS = frozenset({"add", "append", "appendleft", "extend", "insert", "up
 _POP_METHODS = frozenset({"pop", "popleft"})
 _COPY_CALLS = frozenset({"dict", "frozenset", "list", "reversed", "set", "sorted", "tuple"})
 _MAX_CALL_DEPTH = 4
+# Separate aliases in independent branches multiply. The search gives up, and treats the spawn as
+# bounded, when one event is reached with more sets of names than this.
+_MAX_ALTERNATIVES = 64
 
 _Loop = ast.For | ast.AsyncFor
 _Function = ast.FunctionDef | ast.AsyncFunctionDef
-_State = tuple[int, int, frozenset[str], bool]
+_Position = tuple[int, int, bool]
 
 
 def _own_nodes(*roots: ast.AST | None) -> Iterator[ast.AST]:
@@ -114,7 +117,7 @@ def _held_in(expr: ast.AST, held: frozenset[str]) -> bool:
 
 
 def is_fixed_size_iter(iterable: ast.expr, fn_node: ast.AST, mod: ModuleInfo) -> bool:
-    """Return whether *iterable* is a fixed-size slice or a batch of `itertools.batched`."""
+    """Return whether *iterable* is a fixed-size slice, or a name bound only to such batches."""
     if isinstance(iterable, ast.Subscript) and isinstance(iterable.slice, ast.Slice):
         lower, upper = iterable.slice.lower, iterable.slice.upper
         if isinstance(upper, ast.Constant):
@@ -126,17 +129,47 @@ def is_fixed_size_iter(iterable: ast.expr, fn_node: ast.AST, mod: ModuleInfo) ->
         return isinstance(size, (ast.Constant, ast.Name, ast.Attribute))
     if not isinstance(iterable, ast.Name):
         return False
-    binders = [
+    name = iterable.id
+    nodes = list(_own_nodes(*getattr(fn_node, "body", ())))
+    binders = [node for node in nodes if any(name in _target_keys(t) for t in _targets(node))]
+    params = {arg.arg for arg in ast.walk(fn_node) if isinstance(arg, ast.arg)}
+    stores = [
         node
-        for node in _own_nodes(*getattr(fn_node, "body", ()))
-        if any(iterable.id in _target_keys(target) for target in _targets(node))
+        for node in nodes
+        if isinstance(node, ast.Name) and node.id == name and not isinstance(node.ctx, ast.Load)
     ]
-    return bool(binders) and all(
-        isinstance(node, (ast.For, ast.AsyncFor))
-        and isinstance(node.target, ast.Name)
-        and isinstance(node.iter, ast.Call)
-        and _resolve(expr_to_dotted(node.iter.func), mod) == "itertools.batched"
-        for node in binders
+    if (
+        not binders
+        or len(stores) != len(binders)
+        or name in params
+        or any(_adds_to(node, name) for node in nodes)
+    ):
+        return False
+    return all(_binds_batch(node, fn_node, mod) for node in binders)
+
+
+def _adds_to(node: ast.AST, name: str) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in _ADD_METHODS
+        and expr_to_dotted(node.func.value) == name
+    )
+
+
+def _binds_batch(node: ast.AST, fn_node: ast.AST, mod: ModuleInfo) -> bool:
+    """Return whether the statement *node* binds its target to a batch of fixed size."""
+    if not all(isinstance(target, ast.Name) for target in _targets(node)):
+        return False
+    if isinstance(node, (ast.For, ast.AsyncFor)):
+        return (
+            isinstance(node.iter, ast.Call)
+            and _resolve(expr_to_dotted(node.iter.func), mod) == "itertools.batched"
+        )
+    return (
+        isinstance(node, (ast.Assign, ast.AnnAssign))
+        and isinstance(node.value, ast.Subscript)
+        and is_fixed_size_iter(node.value, fn_node, mod)
     )
 
 
@@ -146,6 +179,10 @@ def _resolve(dotted: str | None, mod: ModuleInfo) -> str:
     head, _, tail = dotted.partition(".")
     base = mod.imports.get(head, head)
     return f"{base}.{tail}" if tail else base
+
+
+def _asyncio_name(call: ast.Call, mod: ModuleInfo) -> str:
+    return _resolve(expr_to_dotted(call.func), mod).replace("asyncio.tasks.", "asyncio.")
 
 
 def _creates_limiter(value: ast.expr, mod: ModuleInfo) -> bool:
@@ -515,10 +552,20 @@ class LoopFanoutProver:
                 spawn is not None and any(node is spawn for node in _own_nodes(arg))
             )
 
-        name = _resolve(expr_to_dotted(value.func), scope.mod)
-        if name in {"asyncio.gather", "asyncio.tasks.gather"}:
+        name = _asyncio_name(value, scope.mod)
+        if name == "asyncio.gather":
             return any(_has_task(arg) for arg in value.args)
         if name in {"asyncio.wait_for", "asyncio.shield"}:
+            timeout = value.args[1] if len(value.args) > 1 else _keyword(value, "timeout")
+            if (
+                name == "asyncio.wait_for"
+                and value.args
+                and isinstance(value.args[0], ast.Call)
+                and _asyncio_name(value.args[0], scope.mod) in {"asyncio.shield", "asyncio.wait"}
+                and not _is_none(timeout)
+            ):
+                # The timeout ends the wait, but the tasks behind it keep running.
+                return False
             return bool(value.args) and self._await_settles(
                 value.args[0], held, spawn, loop, scope, seen
             )
@@ -718,22 +765,28 @@ class LoopFanoutProver:
             return any(sub is spawn for sub in _own_nodes(*_event_roots(kind, node)))
 
         found = False
-        work: list[_State] = []
+        work: list[tuple[_Position, frozenset[str]]] = []
+        visited: dict[_Position, list[frozenset[str]]] = {}
+
+        def _push(bid: int, pos: int, held: frozenset[str], repeated: bool) -> None:
+            # Every name in a smaller set is also in the larger one, so the smaller set covers it.
+            seen = visited.setdefault((bid, pos, repeated), [])
+            if not any(names <= held for names in seen):
+                seen.append(held)
+                work.append(((bid, pos, repeated), held))
+
         for bid, block in cfg.blocks.items():
             for pos, (kind, node) in enumerate(block.events):
                 if not _is_spawn(kind, node):
                     continue
                 found = True
                 if not self._event_settles(kind, node, frozenset(), spawn, loop, set()):
-                    work.append((bid, pos + 1, self._rebind(node, frozenset(), spawn), False))
+                    _push(bid, pos + 1, self._rebind(node, frozenset(), spawn), False)
 
-        visited: set[_State] = set()
         while work:
-            state = work.pop()
-            if state in visited:
-                continue
-            visited.add(state)
-            bid, pos, held, repeated = state
+            (bid, pos, repeated), held = work.pop()
+            if len(visited[bid, pos, repeated]) > _MAX_ALTERNATIVES:
+                return True
             block = cfg.blocks[bid]
             settled = (False, False)
             if pos < len(block.events):
@@ -755,20 +808,18 @@ class LoopFanoutProver:
                 elif kind == "stmt":
                     held = self._rebind(node, held, spawn)
                 if pos + 1 < len(block.events):
-                    work.append((bid, pos + 1, held, repeated))
+                    _push(bid, pos + 1, held, repeated)
                     continue
             normal = [succ for succ in block.succs if (bid, succ) not in cfg.exc_edges]
             for idx, succ in enumerate(normal):
                 if idx > 1 or not settled[idx]:
-                    work.append((succ, 0, held, repeated))
+                    _push(succ, 0, held, repeated)
             if repeated:
                 # A task that is still running after an exception between spawn and drain is
                 # ignored, so exception edges only matter for finding the next spawn.
-                work.extend(
-                    (succ, 0, held, repeated)
-                    for succ in block.succs
-                    if (bid, succ) in cfg.exc_edges
-                )
+                for succ in block.succs:
+                    if (bid, succ) in cfg.exc_edges:
+                        _push(succ, 0, held, repeated)
         return found
 
 
