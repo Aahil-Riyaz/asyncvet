@@ -15,8 +15,8 @@ Scans Python files or directories and prints diagnostics.
 - `--select AV001,AV002`: Comma-separated allowlist of rule IDs.
 - `--ignore AV005`: Comma-separated rule IDs to ignore.
 - `--baseline PATH`: Suppress diagnostics whose line-resilient SHA-256 fingerprints match a baseline JSON file (also configurable via `baseline = ".asyncvet-baseline.json"` in `[tool.asyncvet]`).
-- `--generate-baseline PATH`: Write or update a sorted JSON baseline file directly from `check` without triggering an error exit code.
-- `--fail-on-stale-baseline`: Exit `1` when resolved/stale baseline entries exist so teams can prune fixed debt.
+- `--generate-baseline PATH`: Write or update a sorted JSON baseline file directly from `check` without triggering an error exit code. With a Git scope, only the scoped findings are written, with the same fingerprints as in a full check.
+- `--fail-on-stale-baseline`: Exit `1` when resolved/stale baseline entries exist so teams can prune fixed debt. See [Baselines with partial checks](#baselines-with-partial-checks).
 - `--changed-since GIT_REF`: Scope checking to files changed since `GIT_REF` plus any transitive callers discovered via the reverse call graph.
 - `--since GIT_REF`: Filter diagnostics to lines/callers impacted since `GIT_REF` via unified `git diff -U0`.
 - `--staged`: Filter diagnostics to staged git changes (`git diff --cached`) and impacted async callers.
@@ -63,6 +63,12 @@ Manages line-number-resilient SHA-256 baselines (`schema_version: "1.0"`, `tool_
 
 - `asyncvet baseline create [PATHS...] [--output .asyncvet-baseline.json]` (or `asyncvet baseline [PATHS...] -o ...`): Generates a deterministic, sorted JSON baseline of current findings.
 - `asyncvet baseline status [PATHS...] [--baseline .asyncvet-baseline.json] [--json]`: Reports remaining baselined debt, new violations, and resolved/stale entries ready to prune.
+
+#### Baselines with partial checks
+
+- **Git scopes** (`--changed-since`, `--since`, `--staged`): Findings are matched against the baseline before the Git scope is applied. The scope limits which findings are reported and counted as suppressed. It does not limit resolved entries, so untouched debt outside the diff is not stale.
+- **Partial path scans** (`asyncvet check src/api`): Only entries whose file is under a checked path can be resolved. A deleted file under a checked path counts as resolved. A file that fails to parse does not. Entries without a `file` field can always be resolved. Use the same project root as when the baseline was created, because fingerprints contain paths relative to it.
+- **Identical findings**: Repeated findings with the same rule, file, function, sink, and source line differ only by their order. With `--since` or `--staged`, findings on unchanged lines are suppressed first, so an added duplicate is reported on its own line. Without line information, including with `--changed-since`, the number of new findings is correct but the last duplicates are the ones reported. If one duplicate is removed and an identical one is added in the same function, the debt is unchanged and nothing is reported.
 
 ### `asyncvet rules [--category CATEGORY] [--severity {error,warning,info}] [--json] [--markdown]`
 

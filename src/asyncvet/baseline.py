@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -57,6 +57,7 @@ class BaselineFilterResult:
     remaining: tuple[Diagnostic, ...]
     suppressed_count: int
     resolved_count: int
+    resolved_fingerprints: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,13 +298,25 @@ def write_baseline(
     diagnostics: Sequence[Diagnostic],
     *,
     root: Path | None = None,
+    all_diagnostics: Sequence[Diagnostic] | None = None,
 ) -> int:
-    """Write a deterministic, line-resilient JSON baseline file."""
-    fingerprints = assign_resilient_fingerprints(diagnostics, root=root)
+    """Write a deterministic, line-resilient JSON baseline file.
+
+    When *diagnostics* is a subset of a larger check, pass the complete set as
+    *all_diagnostics* so that repeated findings keep their occurrence numbers.
+    """
+    if all_diagnostics is None:
+        all_diagnostics = diagnostics
+    by_id = {
+        id(diag): fp
+        for diag, fp in zip(
+            all_diagnostics, assign_resilient_fingerprints(all_diagnostics, root=root), strict=True
+        )
+    }
     entries: list[dict[str, Any]] = []
     seen_fps: set[str] = set()
-    for idx, diag in enumerate(diagnostics):
-        fp = fingerprints[idx]
+    for diag in diagnostics:
+        fp = by_id[id(diag)]
         if fp in seen_fps:
             continue
         seen_fps.add(fp)
@@ -384,36 +397,125 @@ def load_baseline(path: Path) -> frozenset[str]:
     return frozenset(entry.fingerprint for entry in load_baseline_entries(path))
 
 
+def entry_was_checked(
+    entry: BaselineEntry,
+    targets: Sequence[Path],
+    *,
+    root: Path,
+    unparsed: Iterable[Path] = (),
+) -> bool:
+    """Return whether a scan of *targets* covers the file of *entry*.
+
+    Files that could not be parsed are not covered. Deleted files are covered when
+    they were under a target. Entries without a file are always covered.
+    """
+    if not entry.file:
+        return True
+    path = (root / entry.file).resolve()
+    if any(path == skipped.resolve() for skipped in unparsed):
+        return False
+    return any(path.is_relative_to(target.resolve()) for target in targets)
+
+
+def _suppress_unchanged_first(
+    diagnostics: Sequence[Diagnostic],
+    suppressed: set[int],
+    selected_ids: set[int],
+    changed_ids: set[int],
+    root: Path | None,
+) -> set[int]:
+    """Move suppressions between identical findings so that added ones stay visible.
+
+    Fingerprints number identical findings by position, so inserting one before a
+    baselined finding takes over its number. The number of suppressed findings per
+    group stays the same.
+    """
+    groups: dict[tuple[str, ...], list[int]] = defaultdict(list)
+    source_cache: dict[Path, list[str]] = {}
+    for idx, diag in enumerate(diagnostics):
+        fallback = diag.call_chain[-1].expression if diag.call_chain else diag.message
+        line = _read_normalized_source_line(
+            diag.location.file, diag.location.line, source_cache, fallback
+        )
+        key = (
+            diag.rule_id,
+            _norm_rel_path(diag.location.file, root),
+            diag.enclosing_qualname or "",
+            _terminal_sink(diag),
+            line,
+        )
+        groups[key].append(idx)
+
+    result: set[int] = set()
+    for members in groups.values():
+        members.sort(key=lambda i: (diagnostics[i].location.line, diagnostics[i].location.col))
+        matched = [pos for pos, i in enumerate(members) if i in suppressed]
+        if not matched:
+            continue
+        # A baseline entry for the nth occurrence shows that n occurrences existed.
+        members.sort(
+            key=lambda i: (
+                id(diagnostics[i]) in changed_ids,
+                id(diagnostics[i]) in selected_ids,
+                i not in suppressed,
+            )
+        )
+        existing = members[: matched[-1] + 1]
+        existing.sort(key=lambda i: i not in suppressed)
+        result.update(existing[: len(matched)])
+    return result
+
+
 def filter_by_baseline_detailed(
     diagnostics: Sequence[Diagnostic],
     baseline_fingerprints: Iterable[str],
     *,
     root: Path | None = None,
+    selected: Sequence[Diagnostic] | None = None,
+    changed: Sequence[Diagnostic] = (),
 ) -> BaselineFilterResult:
-    """Filter *diagnostics* against *baseline_fingerprints* and count resolved debt."""
+    """Filter *diagnostics* against *baseline_fingerprints* and count resolved debt.
+
+    *selected* restricts the reported and suppressed findings to a subset of
+    *diagnostics*, such as a Git scope, while matching and resolved debt still use
+    the complete set. *changed* lists the findings on changed lines. Among identical
+    findings, those are the last ones to be suppressed.
+    """
     baseline_set = frozenset(baseline_fingerprints)
     if not baseline_set:
         return BaselineFilterResult(
-            remaining=tuple(diagnostics), suppressed_count=0, resolved_count=0
+            remaining=tuple(diagnostics if selected is None else selected),
+            suppressed_count=0,
+            resolved_count=0,
         )
 
     candidates = _candidate_fingerprints_for(diagnostics, root=root)
-    remaining: list[Diagnostic] = []
     matched_fps: set[str] = set()
-    suppressed = 0
-    for idx, diag in enumerate(diagnostics):
+    suppressed: set[int] = set()
+    for idx in range(len(diagnostics)):
         matched_fp = next((fp for fp in candidates[idx] if fp in baseline_set), None)
         if matched_fp is not None:
-            suppressed += 1
+            suppressed.add(idx)
             matched_fps.add(matched_fp)
-        else:
-            remaining.append(diag)
 
-    resolved = len(baseline_set - matched_fps)
+    if selected is None:
+        selected = diagnostics
+    else:
+        suppressed = _suppress_unchanged_first(
+            diagnostics,
+            suppressed,
+            {id(diag) for diag in selected},
+            {id(diag) for diag in changed},
+            root,
+        )
+    suppressed_ids = {id(diagnostics[idx]) for idx in suppressed}
+    remaining = tuple(diag for diag in selected if id(diag) not in suppressed_ids)
+    resolved = baseline_set - matched_fps
     return BaselineFilterResult(
-        remaining=tuple(remaining),
-        suppressed_count=suppressed,
-        resolved_count=resolved,
+        remaining=remaining,
+        suppressed_count=len(selected) - len(remaining),
+        resolved_count=len(resolved),
+        resolved_fingerprints=resolved,
     )
 
 
@@ -433,8 +535,12 @@ def compute_baseline_status(
     *,
     baseline_path: Path,
     root: Path | None = None,
+    was_checked: Callable[[BaselineEntry], bool] | None = None,
 ) -> BaselineStatusReport:
-    """Compare live *diagnostics* against recorded baseline *entries*."""
+    """Compare live *diagnostics* against recorded baseline *entries*.
+
+    Unmatched entries for which *was_checked* returns false are not resolved.
+    """
     entry_fps = {entry.fingerprint for entry in entries}
     candidates = _candidate_fingerprints_for(diagnostics, root=root)
     new_diags: list[Diagnostic] = []
@@ -449,7 +555,11 @@ def compute_baseline_status(
             new_fps.append(candidates[idx][0])
 
     remaining_entries = tuple(e for e in entries if e.fingerprint in matched_fps)
-    resolved_entries = tuple(e for e in entries if e.fingerprint not in matched_fps)
+    resolved_entries = tuple(
+        e
+        for e in entries
+        if e.fingerprint not in matched_fps and (was_checked is None or was_checked(e))
+    )
     return BaselineStatusReport(
         baseline_path=baseline_path.as_posix(),
         remaining_entries=remaining_entries,

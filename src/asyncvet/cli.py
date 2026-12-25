@@ -23,9 +23,9 @@ from asyncvet.audit import build_audit_report, format_audit
 from asyncvet.baseline import (
     BaselineError,
     compute_baseline_status,
+    entry_was_checked,
     filter_by_baseline_detailed,
     format_baseline_status,
-    load_baseline,
     load_baseline_entries,
     write_baseline,
 )
@@ -66,7 +66,7 @@ from asyncvet.graph import (
 )
 from asyncvet.indexer import discover_python_files, index_project
 from asyncvet.lsp import run_lsp_server
-from asyncvet.models import Severity
+from asyncvet.models import Diagnostic, Severity
 from asyncvet.parallel import resolve_job_count
 from asyncvet.profiler import HotspotStat, StallEvent, TraceReport, write_trace_json
 from asyncvet.report_diff import (
@@ -1057,6 +1057,7 @@ def _check_once(
             )
         )
 
+    changed_line_diagnostics: tuple[Diagnostic, ...] = ()
     if diff_changed_lines is not None:
         diagnostics = filter_diagnostics_by_git_diff(
             report,
@@ -1065,9 +1066,17 @@ def _check_once(
             repo_root=project_root,
             index=report._index,
         )
+        changed_line_diagnostics = filter_diagnostics_by_git_diff(
+            report, diff_changed_lines, scope="lines", repo_root=project_root
+        )
 
     if getattr(args, "generate_baseline", None) is not None:
-        count = write_baseline(args.generate_baseline, diagnostics, root=report.root)
+        count = write_baseline(
+            args.generate_baseline,
+            diagnostics,
+            root=report.root,
+            all_diagnostics=report.diagnostics,
+        )
         print(f"Wrote {count} baseline entry(s) to {args.generate_baseline}")
         return 0
 
@@ -1078,11 +1087,26 @@ def _check_once(
         cfg_bl = Path(config.baseline)
         effective_baseline = cfg_bl if cfg_bl.is_absolute() else (report.root / cfg_bl)
     if effective_baseline is not None:
-        fingerprints = load_baseline(effective_baseline)
-        filtered = filter_by_baseline_detailed(diagnostics, fingerprints, root=report.root)
+        entries = load_baseline_entries(effective_baseline)
+        git_scoped = changed_rel_paths is not None or diff_changed_lines is not None
+        filtered = filter_by_baseline_detailed(
+            report.diagnostics,
+            (entry.fingerprint for entry in entries),
+            root=report.root,
+            selected=diagnostics if git_scoped else None,
+            changed=changed_line_diagnostics,
+        )
         diagnostics = filtered.remaining
         baseline_suppressed = filtered.suppressed_count
-        baseline_resolved = filtered.resolved_count
+        unparsed = tuple(path for path, _ in report.parse_errors)
+        baseline_resolved = len(
+            {
+                entry.fingerprint
+                for entry in entries
+                if entry.fingerprint in filtered.resolved_fingerprints
+                and entry_was_checked(entry, targets, root=report.root, unparsed=unparsed)
+            }
+        )
 
     if getattr(args, "statistics", False):
         if args.format == "json":
@@ -1183,7 +1207,16 @@ def _cmd_baseline(args: argparse.Namespace) -> int:
                 baseline_path = Path(".asyncvet-baseline.json")
         entries = load_baseline_entries(baseline_path)
         status = compute_baseline_status(
-            report.diagnostics, entries, baseline_path=baseline_path, root=report.root
+            report.diagnostics,
+            entries,
+            baseline_path=baseline_path,
+            root=report.root,
+            was_checked=lambda entry: entry_was_checked(
+                entry,
+                targets,
+                root=report.root,
+                unparsed=[path for path, _ in report.parse_errors],
+            ),
         )
         if getattr(args, "json", False):
             print(json.dumps(status.to_dict(root=report.root), indent=2))
