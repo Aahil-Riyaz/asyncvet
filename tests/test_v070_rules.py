@@ -5,9 +5,11 @@ from __future__ import annotations
 import ast
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
+from asyncvet import cancel_settlement
 from asyncvet.analyzer import analyze_paths
 from asyncvet.cache import CACHE_SCHEMA_VERSION
 from asyncvet.config import AsyncVetConfig
@@ -451,6 +453,15 @@ async def maybe_join(task, flag) -> None:
 """
 
 _AV025_UNSETTLED = {
+    "range_alias_shrinks": """
+async def f(ts: list[asyncio.Task]):
+    alias = ts
+    for t in ts:
+        t.cancel()  # BAD
+    for i in range(len(ts)):
+        alias.pop(0)
+        await ts[i]
+""",
     "enumerate_break": """
 async def f(items, flag: bool, names):
     ts = [asyncio.create_task(work()) for _ in items]
@@ -1263,6 +1274,32 @@ def test_av025_follows_long_coroutine_chains(tmp_path: Path, depth: int) -> None
     assert _eval(tmp_path, code.format("await t"), rule_id="AV025") == []
     unsettled = _eval(tmp_path, code.format("await work()"), rule_id="AV025")
     assert len(unsettled) == (1 if depth == 20 else 0)
+
+
+def test_av025_zip_lengths_are_collected_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    walks = 0
+    collect = cancel_settlement._Bindings.__init__
+
+    def counted(self: Any, *args: Any) -> None:
+        nonlocal walks
+        walks += 1
+        collect(self, *args)
+
+    monkeypatch.setattr(cancel_settlement._Bindings, "__init__", counted)
+    names = ", ".join(f"n{i}" for i in range(200))
+    code = (
+        f"{_AV025_PRELUDE}\nasync def f(ts: list[asyncio.Task], {names}):\n"
+        + "".join(f"    x{i} = n0\n" for i in range(2000))
+        + "    for t in ts:\n        t.cancel()\n"
+        + f"    for t, {names.replace('n', 'm')} in zip(ts, {names}):\n        await t\n"
+        + "    for t, y in zip(ts, n0):\n        await t\n" * 100
+    )
+    started = time.perf_counter()
+    assert _eval(tmp_path, code, rule_id="AV025") == []
+    assert time.perf_counter() - started < 15
+    assert walks == 1
 
 
 def test_av025_cold_and_warm_cache_agree(tmp_path: Path) -> None:

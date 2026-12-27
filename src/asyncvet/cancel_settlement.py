@@ -113,7 +113,14 @@ class _Graph:
     captured_names: Names
     outer_names: Names
     group_vars: Names
+    known_bindings: _Bindings | None = None
     settled_seen: bool = False
+
+    @property
+    def bindings(self) -> _Bindings:
+        if self.known_bindings is None:
+            self.known_bindings = _Bindings(self.node, self.mod)
+        return self.known_bindings
 
 
 def _own_nodes(*roots: ast.AST | None) -> Iterator[ast.AST]:
@@ -262,7 +269,7 @@ def _indexed_collection(expr: ast.AST, mod: ModuleInfo) -> ast.expr | None:
     return None
 
 
-def _keeps_elements(body: list[ast.stmt], collection: str, index: str) -> bool:
+def _keeps_elements(body: list[ast.stmt], collection: str, index: str, aliases: Names) -> bool:
     """Return whether `collection[index]` is the same element throughout *body*."""
     fixed = {collection, collection.partition(".")[0], index}
     for node in _own_nodes(*body):
@@ -270,13 +277,13 @@ def _keeps_elements(body: list[ast.stmt], collection: str, index: str) -> bool:
             if expr_to_dotted(node) in fixed:
                 return False
         elif isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Load):
-            if expr_to_dotted(node.value) == collection:
+            if expr_to_dotted(node.value) in aliases:
                 return False
         elif (
             isinstance(node, ast.Call)
             and _method(node) in _ADD_METHODS | _REMOVE_METHODS | {"reverse", "sort"}
             and isinstance(node.func, ast.Attribute)
-            and expr_to_dotted(node.func.value) == collection
+            and expr_to_dotted(node.func.value) in aliases
         ):
             return False
     return True
@@ -292,93 +299,126 @@ class _Extent:
     shortened: bool = False
 
 
-def _extent(expr: ast.expr, node: ast.AST, mod: ModuleInfo, depth: int = 0) -> _Extent:
-    """Describe the length of *expr*, following names that *node* binds once."""
-    unknown = _Extent(ast.dump(expr))
-    shortened = replace(unknown, shortened=True)
-    if depth > 8:
-        return unknown
+class _Bindings:
+    """Assignments and mutations in one function, collected once."""
 
-    def _of(inner: ast.expr) -> _Extent:
-        return _extent(inner, node, mod, depth + 1)
-
-    def _exactly(count: int) -> _Extent:
-        return replace(unknown, exact=count, at_most=count)
-
-    if isinstance(expr, ast.Name):
-        return _name_extent(expr, unknown, node, _of)
-    if isinstance(expr, (ast.List, ast.Tuple)):
-        starred = any(isinstance(elt, ast.Starred) for elt in expr.elts)
-        return unknown if starred else _exactly(len(expr.elts))
-    if isinstance(expr, ast.Set):
-        return replace(shortened, at_most=len(expr.elts))
-    if isinstance(expr, ast.Dict):
-        return unknown if None in expr.keys else _exactly(len(expr.keys))
-    if isinstance(expr, (*_COMPREHENSIONS, ast.DictComp)):
-        if len(expr.generators) != 1:
-            return unknown
-        source = _of(expr.generators[0].iter)
-        if expr.generators[0].ifs or isinstance(expr, ast.SetComp):
-            return replace(shortened, at_most=source.at_most)
-        return source
-    if isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Slice):
-        lower, upper, step = expr.slice.lower, expr.slice.upper, expr.slice.step
-        if lower is None and upper is None and (step is None or ast.unparse(step) == "-1"):
-            return _of(expr.value)
-        if lower is None and isinstance(upper, ast.Constant) and isinstance(upper.value, int):
-            return replace(shortened, at_most=upper.value)
-        return shortened
-    if isinstance(expr, ast.Call):
-        if _method(expr) in {"copy", "items", "keys", "values"} and not expr.args:
-            assert isinstance(expr.func, ast.Attribute)
-            return _of(expr.func.value)
-        if _resolve(expr.func, mod) == "itertools.islice":
-            return shortened
-        called = _builtin_call(expr, mod)
-        if called in {"filter", "frozenset", "set"}:
-            return shortened
-        if called == "range":
-            collection = _indexed_collection(expr, mod)
-            if collection is not None:
-                return _of(collection)
-            size = expr.args[0] if len(expr.args) == 1 else None
-            if isinstance(size, ast.Constant) and isinstance(size.value, int):
-                return _exactly(max(size.value, 0))
-            return unknown if isinstance(size, (ast.Name, ast.Attribute)) else shortened
-        if called in _COPY_CALLS | {"enumerate"} and expr.args:
-            return _of(expr.args[0])
-    return unknown
-
-
-def _name_extent(
-    name: ast.Name, unknown: _Extent, node: ast.AST, extent_of: Callable[[ast.expr], _Extent]
-) -> _Extent:
-    stores = 0
-    values: list[ast.expr] = []
-    grows = False
-    for sub in _own_nodes(*getattr(node, "body", ())):
-        if isinstance(sub, ast.Name) and sub.id == name.id and isinstance(sub.ctx, ast.Store):
-            stores += 1
-        elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
-            if expr_to_dotted(sub.func.value) == name.id:
+    def __init__(self, node: ast.AsyncFunctionDef | ast.FunctionDef, mod: ModuleInfo) -> None:
+        self.mod = mod
+        self.stores: dict[str, int] = {}
+        self.values: dict[str, list[ast.expr]] = {}
+        self.grows: set[str] = set()
+        self.shrinks: set[str] = set()
+        self._links: dict[str, set[str]] = {}
+        self._extents: dict[ast.expr, _Extent] = {}
+        self._aliases: dict[str, Names] = {}
+        for sub in _own_nodes(*node.body):
+            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                self.stores[sub.id] = self.stores.get(sub.id, 0) + 1
+            elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
+                owner = expr_to_dotted(sub.func.value) or ""
                 if sub.func.attr in _REMOVE_METHODS:
-                    return replace(unknown, shortened=True)
-                grows |= sub.func.attr in _ADD_METHODS
-        elif isinstance(sub, (ast.Assign, ast.AnnAssign)) and sub.value is not None:
-            targets = sub.targets if isinstance(sub, ast.Assign) else [sub.target]
-            if any(isinstance(target, ast.Name) and target.id == name.id for target in targets):
-                values.append(sub.value)
-    return extent_of(values[0]) if stores == len(values) == 1 and not grows else unknown
+                    self.shrinks.add(owner)
+                elif sub.func.attr in _ADD_METHODS:
+                    self.grows.add(owner)
+            elif isinstance(sub, (ast.Assign, ast.AnnAssign, ast.NamedExpr)) and sub.value:
+                for target in sub.targets if isinstance(sub, ast.Assign) else [sub.target]:
+                    self._bind(target, sub.value)
 
+    def _bind(self, target: ast.expr, value: ast.expr) -> None:
+        if isinstance(target, ast.Name):
+            self.values.setdefault(target.id, []).append(value)
+        if isinstance(value, (ast.Name, ast.Attribute)):
+            for name in _target_names(target):
+                for source in _target_names(value):
+                    self._links.setdefault(name, set()).add(source)
+                    self._links.setdefault(source, set()).add(name)
 
-def _can_end_first(other: ast.expr, tasks: ast.expr, node: ast.AST, mod: ModuleInfo) -> bool:
-    """Return whether the source shows that *other* can have fewer elements than *tasks*."""
-    short, full = _extent(other, node, mod), _extent(tasks, node, mod)
-    if short.origin == full.origin:
-        return False
-    if short.exact is not None:
-        return full.at_most is None or full.at_most > short.exact
-    return short.shortened
+    def aliases(self, name: str) -> Names:
+        """Return the names that may refer to the same object as *name*, with *name* itself."""
+        if name not in self._aliases:
+            found, queue = {name}, [name]
+            while queue:
+                new = self._links.get(queue.pop(), set()) - found
+                found |= new
+                queue.extend(new)
+            self._aliases.update(dict.fromkeys(found, frozenset(found)))
+        return self._aliases[name]
+
+    def can_end_first(self, other: ast.expr, tasks: ast.expr) -> bool:
+        """Return whether the source shows that *other* can have fewer elements than *tasks*."""
+        short, full = self.extent(other), self.extent(tasks)
+        if short.origin == full.origin:
+            return False
+        if short.exact is not None:
+            return full.at_most is None or full.at_most > short.exact
+        return short.shortened
+
+    def extent(self, expr: ast.expr) -> _Extent:
+        """Describe the length of *expr*, following names that the function binds once."""
+        if expr not in self._extents:
+            self._extents[expr] = self._describe(expr)
+        return self._extents[expr]
+
+    def _describe(self, expr: ast.expr, depth: int = 0) -> _Extent:
+        mod = self.mod
+        unknown = _Extent(ast.dump(expr))
+        shortened = replace(unknown, shortened=True)
+        if depth > 8:
+            return unknown
+
+        def _of(inner: ast.expr) -> _Extent:
+            return self._describe(inner, depth + 1)
+
+        def _exactly(count: int) -> _Extent:
+            return replace(unknown, exact=count, at_most=count)
+
+        if isinstance(expr, ast.Name):
+            if expr.id in self.shrinks:
+                return shortened
+            values = self.values.get(expr.id, [])
+            once = self.stores.get(expr.id) == len(values) == 1 and expr.id not in self.grows
+            return _of(values[0]) if once else unknown
+        if isinstance(expr, (ast.List, ast.Tuple)):
+            starred = any(isinstance(elt, ast.Starred) for elt in expr.elts)
+            return unknown if starred else _exactly(len(expr.elts))
+        if isinstance(expr, ast.Set):
+            return replace(shortened, at_most=len(expr.elts))
+        if isinstance(expr, ast.Dict):
+            return unknown if None in expr.keys else _exactly(len(expr.keys))
+        if isinstance(expr, (*_COMPREHENSIONS, ast.DictComp)):
+            if len(expr.generators) != 1:
+                return unknown
+            source = _of(expr.generators[0].iter)
+            if expr.generators[0].ifs or isinstance(expr, ast.SetComp):
+                return replace(shortened, at_most=source.at_most)
+            return source
+        if isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Slice):
+            lower, upper, step = expr.slice.lower, expr.slice.upper, expr.slice.step
+            if lower is None and upper is None and (step is None or ast.unparse(step) == "-1"):
+                return _of(expr.value)
+            if lower is None and isinstance(upper, ast.Constant) and isinstance(upper.value, int):
+                return replace(shortened, at_most=upper.value)
+            return shortened
+        if isinstance(expr, ast.Call):
+            if _method(expr) in {"copy", "items", "keys", "values"} and not expr.args:
+                assert isinstance(expr.func, ast.Attribute)
+                return _of(expr.func.value)
+            if _resolve(expr.func, mod) == "itertools.islice":
+                return shortened
+            called = _builtin_call(expr, mod)
+            if called in {"filter", "frozenset", "set"}:
+                return shortened
+            if called == "range":
+                collection = _indexed_collection(expr, mod)
+                if collection is not None:
+                    return _of(collection)
+                size = expr.args[0] if len(expr.args) == 1 else None
+                if isinstance(size, ast.Constant) and isinstance(size.value, int):
+                    return _exactly(max(size.value, 0))
+                return unknown if isinstance(size, (ast.Name, ast.Attribute)) else shortened
+            if called in _COPY_CALLS | {"enumerate"} and expr.args:
+                return _of(expr.args[0])
+        return unknown
 
 
 def _reduce(held: Held, settled: Names) -> Held | None:
@@ -849,7 +889,7 @@ class CancelSettlement:
                     for arg, item in zip(args, targets, strict=True)
                     if same_size
                     or not any(
-                        _can_end_first(other, arg, graph.node, graph.mod)
+                        graph.bindings.can_end_first(other, arg)
                         for other in args
                         if other is not arg
                     )
@@ -860,7 +900,7 @@ class CancelSettlement:
             return [
                 (frozenset({name}), frozenset({f"{name}[{target.id}]"}))
                 for name in _target_names(indexed)
-                if _keeps_elements(loop.body, name, target.id)
+                if _keeps_elements(loop.body, name, target.id, graph.bindings.aliases(name))
             ]
         if (
             isinstance(iterable, ast.Call)
