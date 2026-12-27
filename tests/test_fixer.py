@@ -144,6 +144,48 @@ def test_fix_never_turns_generator_expression_into_async_generator(tmp_path: Pat
     assert fix_paths([app]).total_applied == 0
 
 
+def test_fix_awaits_inside_generator_expression_that_is_already_async(tmp_path: Path) -> None:
+    app = tmp_path / "async_genexps.py"
+    fixable = {
+        "await_element": "(await one() or time.sleep(0) for _ in range(3))",
+        "await_condition": "(time.sleep(0) or 1 for _ in range(3) if await one())",
+        "await_later_iter": "(time.sleep(0) or 1 for _ in range(3) for _ in [await one()])",
+        "async_list_comp": "(time.sleep(0) or len([t async for t in ticks()]) for _ in range(3))",
+        "await_nested_first_iter": (
+            "(time.sleep(0) or sum(x for x in [await one()]) for _ in range(3))"
+        ),
+    }
+    unfixable = {
+        "await_first_iter": "(time.sleep(0) or 1 for _ in [await one()] * 3)",
+        "await_nested_element": "(time.sleep(0) or (await one() for _ in [1]) for _ in range(3))",
+    }
+    app.write_text(
+        "import asyncio\nimport time\n\n"
+        "async def one():\n    return 1\n\n"
+        "async def ticks():\n    yield 1\n\n"
+        + "\n".join(
+            f"async def {name}():\n    return {expr}\n"
+            for name, expr in {**fixable, **unfixable}.items()
+        ),
+        encoding="utf-8",
+    )
+
+    assert fix_paths([app]).total_applied == len(fixable)
+
+    updated = app.read_text(encoding="utf-8")
+    namespace: dict[str, Any] = {}
+    exec(compile(updated, str(app), "exec"), namespace)  # noqa: S102
+
+    async def drain(name: str) -> int:
+        return len([item async for item in await namespace[name]()])
+
+    for name in fixable:
+        assert asyncio.run(drain(name)) == 3, name
+    for name, expr in unfixable.items():
+        assert f"return {expr}\n" in updated, name
+        assert len(list(asyncio.run(namespace[name]()))) == 3, name
+
+
 def test_fix_event_loop_lookup_inside_generator_expression(tmp_path: Path) -> None:
     app = tmp_path / "loop_lookup.py"
     app.write_text(

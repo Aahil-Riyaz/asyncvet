@@ -297,6 +297,25 @@ def _find_asyncio_import_offset(
     return offset, f"import asyncio{nl}"
 
 
+def _is_async_genexp(genexp: ast.GeneratorExp) -> bool:
+    """Return True if *genexp* already awaits in its own scope, making it an async generator."""
+    if any(gen.is_async for gen in genexp.generators):
+        return True
+    first, *rest = genexp.generators
+    stack: list[ast.AST] = [genexp.elt, *first.ifs, *rest]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, ast.Await) or (isinstance(cur, ast.comprehension) and cur.is_async):
+            return True
+        if isinstance(cur, ast.Lambda):
+            continue
+        if isinstance(cur, ast.GeneratorExp):
+            stack.append(cur.generators[0].iter)
+            continue
+        stack.extend(ast.iter_child_nodes(cur))
+    return False
+
+
 def _walk_own_async_fn(
     fn_node: ast.AsyncFunctionDef,
 ) -> tuple[list[tuple[ast.Call, ast.AST | None, bool]], list[ast.ExceptHandler]]:
@@ -316,11 +335,12 @@ def _walk_own_async_fn(
             calls.append((cur, parent, can_await))
         elif isinstance(cur, ast.ExceptHandler):
             handlers.append(cur)
-        elif isinstance(cur, ast.GeneratorExp) and not any(g.is_async for g in cur.generators):
+        elif isinstance(cur, ast.GeneratorExp):
+            is_async = _is_async_genexp(cur)
             first = cur.generators[0]
             stack.append((first.iter, first, can_await))
-            stack.extend((node, first, False) for node in (first.target, *first.ifs))
-            stack.extend((node, cur, False) for node in (cur.elt, *cur.generators[1:]))
+            stack.extend((node, first, is_async) for node in (first.target, *first.ifs))
+            stack.extend((node, cur, is_async) for node in (cur.elt, *cur.generators[1:]))
             continue
         for child in ast.iter_child_nodes(cur):
             stack.append((child, cur, can_await))
