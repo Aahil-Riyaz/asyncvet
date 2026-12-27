@@ -148,6 +148,53 @@ def _spawn_lines(source: str) -> list[int]:
 
 
 _UNBOUNDED = {
+    "conditional_error_counter": """
+async def f(items):
+    errors = 0
+    async with asyncio.TaskGroup() as tg:
+        for item in items:
+            if not item:
+                errors += 1
+            if errors > 3:
+                break
+            tg.create_task(work(item))  # BAD
+""",
+    "error_counter_in_handler": """
+async def f(items):
+    errors = 0
+    for item in items:
+        asyncio.create_task(work(item))  # BAD
+        try:
+            await work(item)
+        except ValueError:
+            errors += 1
+            if errors > 3:
+                break
+""",
+    "counter_skipped_by_continue": """
+async def f(items):
+    count = 0
+    for item in items:
+        if count > 3:
+            break
+        asyncio.create_task(work(item))  # BAD
+        if not item:
+            continue
+        count += 1
+""",
+    "counter_skipped_by_exception": """
+async def f(items):
+    count = 0
+    for item in items:
+        try:
+            await work(item)
+            count += 1
+        except ValueError:
+            pass
+        if count > 3:
+            break
+        asyncio.create_task(work(item))  # BAD
+""",
     "shield_with_timeout": """
 async def f(items):
     for item in items:
@@ -374,6 +421,52 @@ async def f(groups):
 }
 
 _BOUNDED = {
+    "counter_after_the_check": """
+async def f(items):
+    count = 0
+    for item in items:
+        if count >= 10:
+            break
+        count += 1
+        asyncio.create_task(work(item))
+""",
+    "counter_after_the_spawn": """
+async def f(items):
+    count = 0
+    for item in items:
+        if count >= 10:
+            break
+        asyncio.create_task(work(item))
+        count += 1
+""",
+    "counter_next_to_a_conditional_spawn": """
+async def f(items):
+    count = 0
+    tasks = []
+    for item in items:
+        if not item:
+            continue
+        if item != 1:
+            tasks.append(asyncio.create_task(work(item)))
+            count += 1
+        if count >= 10:
+            await asyncio.gather(*tasks)
+            tasks.clear()
+            count = 0
+""",
+    "counter_in_try": """
+async def f(items):
+    count = 0
+    for item in items:
+        try:
+            await work(item)
+            count += 1
+            if count > 3:
+                break
+        except ValueError:
+            continue
+        asyncio.create_task(work(item))
+""",
     "shield_without_timeout": """
 async def f(items):
     for item in items:
@@ -651,6 +744,30 @@ def test_av014_path_search_is_bounded(
     report = analyze_source(source, config=AsyncVetConfig(select=("AV014",)))
     assert time.perf_counter() - started < 10
     assert _flagged_lines(report) == _spawn_lines(source)
+
+
+@pytest.mark.parametrize(
+    "spawn",
+    [
+        "asyncio.create_task(work(i))",
+        "tasks.append(asyncio.create_task(work(i)))",
+        "asyncio.create_task(limited(i, sem))",
+    ],
+)
+def test_av014_many_spawns_in_one_loop(
+    spawn: str, analyze_source: Callable[..., AnalysisReport]
+) -> None:
+    count = 600
+    source = (
+        f"{_PRELUDE}\nasync def limited(i, sem):\n    async with sem:\n        await work(i)\n\n"
+        "async def f(items, sem: asyncio.Semaphore):\n    tasks = []\n    for i in items:\n"
+        + f"        {spawn}\n"
+        * count
+    )
+    started = time.perf_counter()
+    report = analyze_source(source, config=AsyncVetConfig(select=("AV014",)))
+    assert time.perf_counter() - started < 15
+    assert len(_flagged_lines(report)) == (0 if "limited" in spawn else count)
 
 
 def test_av014_cold_and_warm_cache_agree(tmp_path: Path) -> None:

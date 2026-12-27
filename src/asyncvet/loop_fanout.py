@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 
 from asyncvet.callgraph import resolve_project_callees
 from asyncvet.cfg import ControlFlowGraph, build_cfg
@@ -34,7 +35,12 @@ _MAX_ALTERNATIVES = 64
 
 _Loop = ast.For | ast.AsyncFor
 _Function = ast.FunctionDef | ast.AsyncFunctionDef
-_Position = tuple[int, int, bool]
+_Position = tuple[int, int]
+_Edges = tuple[bool, bool]
+# Marks a loop counter among the held names: incremented, or checked against a limit. A path that
+# does both between two spawns is bounded, in either order.
+_COUNTED = "+"
+_CHECKED = "?"
 
 
 def _own_nodes(*roots: ast.AST | None) -> Iterator[ast.AST]:
@@ -211,6 +217,34 @@ class _Scope:
         self.nodes: list[ast.AST] = list(_own_nodes(*node.body)) if node is not None else []
 
 
+@dataclass(slots=True)
+class _Event:
+    """One CFG event with the names that it mentions."""
+
+    kind: str
+    node: ast.AST
+    names: frozenset[str]
+    has_call: bool
+
+
+@dataclass(slots=True)
+class _LoopInfo:
+    """Facts about one loop that every spawn inside it shares."""
+
+    nodes: list[ast.AST]
+    inside: set[int]
+    fresh: set[str]
+    acquires: set[str]
+    counters: frozenset[str]
+    # Names that make an event relevant even when it mentions no held name.
+    relevant: frozenset[str]
+    shrinks: dict[str, bool] = field(default_factory=dict)
+    # The outcome of an event for one set of held names, when the event has no spawn in question.
+    effects: dict[tuple[ast.AST, frozenset[str]], tuple[bool, frozenset[str], _Edges]] = field(
+        default_factory=dict
+    )
+
+
 class LoopFanoutProver:
     """Decide whether spawns inside the loops of one function are bounded."""
 
@@ -225,6 +259,12 @@ class LoopFanoutProver:
         self.load_ast = load_ast
         self.scope = _Scope(fn, mod)
         self._cfg: ControlFlowGraph | None = None
+        self._events: dict[int, list[_Event]] = {}
+        self._call_positions: dict[ast.AST, list[_Position]] = {}
+        self._loops: dict[ast.AST, _LoopInfo] = {}
+        self._limiters_in: dict[ast.AST, set[str]] = {}
+        self._assigned: dict[str, list[ast.expr | None]] | None = None
+        self._call_sites: dict[str, dict[tuple[int, int], list[CallSite]]] = {}
 
     # -- Limiters -------------------------------------------------------------------------
 
@@ -298,11 +338,11 @@ class LoopFanoutProver:
                             _is_async_limiter_name(expr_to_dotted(node) or "", scope.mod.imports)
                             for node in ast.walk(arg.annotation)
                         )
-                if expr.id in self._created_limiters(list(_own_nodes(*fn.node.body)), scope.mod):
+                if expr.id in self._limiters_created_in(fn.node, scope.mod):
                     return True
                 fn = self._enclosing(fn)
-            body = scope.mod.tree.body if scope.mod.tree is not None else []
-            return expr.id in self._created_limiters(list(_own_nodes(*body)), scope.mod)
+            tree = scope.mod.tree
+            return tree is not None and expr.id in self._limiters_created_in(tree, scope.mod)
         if not isinstance(expr, ast.Attribute):
             return False
         for owner in self._types(expr.value, scope):
@@ -310,11 +350,15 @@ class LoopFanoutProver:
             for qualname in info.methods.values() if info is not None else ():
                 method = self.index.functions.get(qualname)
                 loaded = self._function_node(method) if method is not None else None
-                if loaded is not None and f"self.{expr.attr}" in self._created_limiters(
-                    list(_own_nodes(*loaded[0].body)), loaded[1]
-                ):
+                if loaded is not None and f"self.{expr.attr}" in self._limiters_created_in(*loaded):
                     return True
         return False
+
+    def _limiters_created_in(self, owner: _Function | ast.Module, mod: ModuleInfo) -> set[str]:
+        if owner not in self._limiters_in:
+            nodes = list(_own_nodes(*owner.body))
+            self._limiters_in[owner] = self._created_limiters(nodes, mod)
+        return self._limiters_in[owner]
 
     def _created_limiters(self, nodes: Sequence[ast.AST], mod: ModuleInfo) -> set[str]:
         return {
@@ -372,8 +416,12 @@ class LoopFanoutProver:
         found = self._resolve_function(call.func, scope)
         if found:
             return found
-        position = (call.lineno, call.col_offset + 1)
-        sites: list[CallSite] = [cs for cs in scope.fn.calls if (cs.line, cs.col) == position]
+        by_position = self._call_sites.get(scope.fn.qualname)
+        if by_position is None:
+            by_position = self._call_sites[scope.fn.qualname] = {}
+            for cs in scope.fn.calls:
+                by_position.setdefault((cs.line, cs.col), []).append(cs)
+        sites = by_position.get((call.lineno, call.col_offset + 1), [])
         return [target for cs in sites for target in resolve_project_callees(cs, self.index)]
 
     def _function_node(self, fn: FunctionInfo) -> tuple[_Function, ModuleInfo] | None:
@@ -476,16 +524,10 @@ class LoopFanoutProver:
     def _target_is_limited(self, spawn: ast.Call, loop: _Loop) -> bool:
         if not spawn.args:
             return False
-        nodes = list(_own_nodes(*loop.body))
-        fresh = self._created_limiters(nodes, self.scope.mod)
+        fresh = self._loop_info(loop).fresh
         target: ast.expr = spawn.args[0]
         if isinstance(target, ast.Name):
-            values = [
-                node.value
-                for node in self.scope.nodes
-                if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr))
-                and any(target.id in _target_keys(item) for item in _targets(node))
-            ]
+            values = self._assigned_values(target.id)
             if len(values) == 1 and values[0] is not None:
                 target = values[0]
         seen = frozenset({self.scope.fn.qualname})
@@ -496,10 +538,43 @@ class LoopFanoutProver:
             return self._call_is_limited(func, args, target, self.scope, fresh, seen)
         return self._call_is_limited(target, spawn.args[1:], spawn, self.scope, fresh, seen)
 
-    def _loop_acquires(self, loop: _Loop) -> set[str]:
-        """Return limiters that *loop* acquires and leaves for the task to release."""
-        nodes = list(_own_nodes(*loop.body))
-        fresh = self._created_limiters(nodes, self.scope.mod)
+    def _assigned_values(self, name: str) -> list[ast.expr | None]:
+        """Return the value of every assignment to *name* in the function."""
+        if self._assigned is None:
+            self._assigned = {}
+            for node in self.scope.nodes:
+                if isinstance(node, (ast.Assign, ast.AnnAssign, ast.NamedExpr)):
+                    for key in {key for item in _targets(node) for key in _target_keys(item)}:
+                        self._assigned.setdefault(key, []).append(node.value)
+        return self._assigned.get(name, [])
+
+    def _loop_info(self, loop: _Loop) -> _LoopInfo:
+        if loop not in self._loops:
+            nodes = list(_own_nodes(*loop.body))
+            fresh = self._created_limiters(nodes, self.scope.mod)
+            tested = {
+                sub.id
+                for node in nodes
+                if isinstance(node, (ast.If, ast.While))
+                for sub in _own_nodes(node.test)
+                if isinstance(sub, ast.Name)
+            }
+            counters = frozenset(tested & {key for node in nodes for key in _incremented(node)})
+            acquires = self._loop_acquires(nodes, fresh)
+            self._loops[loop] = _LoopInfo(
+                nodes=nodes,
+                inside={id(node) for stmt in loop.body for node in ast.walk(stmt)},
+                fresh=fresh,
+                acquires=acquires,
+                counters=counters,
+                relevant=counters
+                | _enumerate_index(loop)
+                | {f"{key}.acquire".lstrip(".") for key in acquires},
+            )
+        return self._loops[loop]
+
+    def _loop_acquires(self, nodes: Sequence[ast.AST], fresh: set[str]) -> set[str]:
+        """Return limiters that a loop acquires and leaves for the task to release."""
         handlers = [node for node in nodes if isinstance(node, ast.ExceptHandler)]
         in_handler = {id(sub) for node in handlers for sub in _own_nodes(*node.body)}
         acquired: set[str] = set()
@@ -518,7 +593,14 @@ class LoopFanoutProver:
 
     def _can_shrink(self, key: str, loop: _Loop) -> bool:
         """Return whether *loop* removes finished tasks from the collection *key*."""
-        for node in _own_nodes(*loop.body):
+        info = self._loop_info(loop)
+        if key not in info.shrinks:
+            info.shrinks[key] = self._shrinks(key, info.nodes)
+        return info.shrinks[key]
+
+    @staticmethod
+    def _shrinks(key: str, nodes: Sequence[ast.AST]) -> bool:
+        for node in nodes:
             if isinstance(node, (ast.Assign, ast.AnnAssign)) or (
                 isinstance(node, ast.AugAssign) and isinstance(node.op, (ast.Sub, ast.BitAnd))
             ):
@@ -649,7 +731,7 @@ class LoopFanoutProver:
         return False
 
     def _is_size(self, expr: ast.AST, held: frozenset[str], loop: _Loop) -> bool:
-        """Return whether *expr* is the size of a held collection or a loop counter."""
+        """Return whether *expr* is the size of a held collection or a counted loop counter."""
         if isinstance(expr, ast.NamedExpr):
             return self._is_size(expr.value, held, loop)
         if isinstance(expr, ast.Call):
@@ -661,19 +743,7 @@ class LoopFanoutProver:
             )
         if not isinstance(expr, ast.Name):
             return False
-        if (
-            isinstance(loop.iter, ast.Call)
-            and expr_to_dotted(loop.iter.func) == "enumerate"
-            and isinstance(loop.target, ast.Tuple)
-            and expr.id in _target_keys(loop.target.elts[0])
-        ):
-            return True
-        return any(
-            isinstance(node, ast.AugAssign)
-            and isinstance(node.op, ast.Add)
-            and expr.id in _target_keys(node.target)
-            for node in _own_nodes(*loop.body)
-        )
+        return expr.id in _enumerate_index(loop) or _COUNTED + expr.id in held
 
     def _size_is_reset(self, expr: ast.AST, loop: _Loop) -> bool:
         keys = {expr_to_dotted(arg) for arg in expr.args} if isinstance(expr, ast.Call) else set()
@@ -749,78 +819,166 @@ class LoopFanoutProver:
                     names.discard(key)
         return frozenset(names)
 
+    def _index_events(self, node: _Function) -> ControlFlowGraph:
+        cfg = self._cfg = build_cfg(node)
+        for bid, block in cfg.blocks.items():
+            self._events[bid] = []
+            for pos, (kind, item) in enumerate(block.events):
+                names: set[str] = set()
+                has_call = False
+                for sub in _own_nodes(*_event_roots(kind, item)):
+                    if isinstance(sub, (ast.Name, ast.Attribute)):
+                        names.add(expr_to_dotted(sub) or "")
+                    elif isinstance(sub, ast.Call):
+                        has_call = True
+                        self._call_positions.setdefault(sub, []).append((bid, pos))
+                self._events[bid].append(_Event(kind, item, frozenset(names), has_call))
+        return cfg
+
+    def _effect(
+        self, event: _Event, held: frozenset[str], spawn: ast.Call, loop: _Loop, has_spawn: bool
+    ) -> tuple[bool, frozenset[str], _Edges]:
+        """Return whether *event* settles the task, the names held after it, and the edges."""
+        info = self._loop_info(loop)
+        kind, node = event.kind, event.node
+        # The end of a TaskGroup block depends on the spawn, so its result is not shared.
+        shared = not has_spawn and kind != "with_exit"
+        key = (node, held)
+        if shared and key in info.effects:
+            return info.effects[key]
+        settled = self._event_settles(kind, node, held, spawn, loop, info.acquires)
+        edges = (False, False)
+        if not settled:
+            if kind == "if_test" and isinstance(node, ast.expr):
+                edges = self._settled_edges(node, held, loop)
+            elif isinstance(node, ast.While):
+                edges = self._settled_edges(node.test, held, loop)
+            elif kind == "stmt":
+                held = self._rebind(node, held, spawn)
+                for name in _incremented(node) & info.counters:
+                    settled |= _CHECKED + name in held
+                    held |= {_COUNTED + name}
+        result = (settled, held, edges)
+        if shared:
+            info.effects[key] = result
+        return result
+
+    def _checked_counters(
+        self, event: _Event, held: frozenset[str], loop: _Loop
+    ) -> tuple[frozenset[str], frozenset[str]]:
+        """Return the counters that each outcome of a test limits, once they are incremented."""
+        test = event.node.test if isinstance(event.node, ast.While) else event.node
+        limited: tuple[set[str], set[str]] = (set(), set())
+        if (event.kind == "if_test" or isinstance(event.node, ast.While)) and isinstance(
+            test, ast.expr
+        ):
+            for name in event.names & self._loop_info(loop).counters:
+                edges = self._settled_edges(test, held | {_COUNTED + name}, loop)
+                for outcome, names in zip(edges, limited, strict=True):
+                    if outcome:
+                        names.add(_CHECKED + name)
+        return frozenset(limited[0]), frozenset(limited[1])
+
     def is_bounded(self, spawn: ast.Call, loop: _Loop) -> bool:
         """Return whether repeating *loop* keeps the number of running *spawn* tasks bounded."""
         if self._target_is_limited(spawn, loop):
             return True
-        if self._cfg is None:
-            if self.scope.fn.node is None:
-                return False
-            self._cfg = build_cfg(self.scope.fn.node)
-        cfg = self._cfg
-        inside = {id(node) for stmt in loop.body for node in ast.walk(stmt)}
-        acquires = self._loop_acquires(loop)
+        if self.scope.fn.node is None:
+            return False
+        cfg = self._cfg or self._index_events(self.scope.fn.node)
+        info = self._loop_info(loop)
+        positions = self._call_positions.get(spawn, [])
 
-        def _is_spawn(kind: str, node: ast.AST) -> bool:
-            return any(sub is spawn for sub in _own_nodes(*_event_roots(kind, node)))
+        work: list[tuple[int, int, bool, frozenset[str]]] = []
+        visited: dict[tuple[int, bool], list[frozenset[str]]] = {}
 
-        found = False
-        work: list[tuple[_Position, frozenset[str]]] = []
-        visited: dict[_Position, list[frozenset[str]]] = {}
-
-        def _push(bid: int, pos: int, held: frozenset[str], repeated: bool) -> None:
+        def _push(bid: int, held: frozenset[str], repeated: bool) -> None:
             # Every name in a smaller set is also in the larger one, so the smaller set covers it.
-            seen = visited.setdefault((bid, pos, repeated), [])
+            seen = visited.setdefault((bid, repeated), [])
             if not any(names <= held for names in seen):
                 seen.append(held)
-                work.append(((bid, pos, repeated), held))
+                work.append((bid, 0, repeated, held))
 
-        for bid, block in cfg.blocks.items():
-            for pos, (kind, node) in enumerate(block.events):
-                if not _is_spawn(kind, node):
-                    continue
-                found = True
-                if not self._event_settles(kind, node, frozenset(), spawn, loop, set()):
-                    _push(bid, pos + 1, self._rebind(node, frozenset(), spawn), False)
+        for bid, pos in positions:
+            kind, node = cfg.blocks[bid].events[pos]
+            if not self._event_settles(kind, node, frozenset(), spawn, loop, set()):
+                work.append((bid, pos + 1, False, self._rebind(node, frozenset(), spawn)))
 
         while work:
-            (bid, pos, repeated), held = work.pop()
-            if len(visited[bid, pos, repeated]) > _MAX_ALTERNATIVES:
+            bid, start, repeated, held = work.pop()
+            if len(visited.get((bid, repeated), ())) > _MAX_ALTERNATIVES:
                 return True
             block = cfg.blocks[bid]
-            settled = (False, False)
-            if pos < len(block.events):
-                kind, node = block.events[pos]
+            handlers = [succ for succ in block.succs if (bid, succ) in cfg.exc_edges]
+            settled: _Edges = (False, False)
+            checked: tuple[frozenset[str], frozenset[str]] = (frozenset(), frozenset())
+            may_raise = done = False
+            for pos in range(start, len(block.events)):
+                event = self._events[bid][pos]
+                node = event.node
+                settled = (False, False)
+                checked = (frozenset(), frozenset())
                 if node is loop:
                     held -= _target_keys(loop.target)
                     repeated = True
                     settled = (False, True)
-                elif id(node) not in inside or self._event_settles(
-                    kind, node, held, spawn, loop, acquires
+                    continue
+                if id(node) not in info.inside:
+                    done = True
+                    break
+                has_spawn = (bid, pos) in positions
+                if (
+                    not has_spawn
+                    and event.kind != "with_exit"
+                    and held.isdisjoint(event.names)
+                    and info.relevant.isdisjoint(event.names)
                 ):
+                    may_raise |= event.has_call
                     continue
-                elif repeated and _is_spawn(kind, node):
+                before = held
+                done, held, settled = self._effect(event, held, spawn, loop, has_spawn)
+                if repeated and may_raise and _incremented(node) & info.counters:
+                    # An earlier statement of the `try` body can skip the increment.
+                    for succ in handlers:
+                        _push(succ, before, repeated)
+                if done:
+                    break
+                if repeated and has_spawn:
                     return False
-                elif kind == "if_test" and isinstance(node, ast.expr):
-                    settled = self._settled_edges(node, held, loop)
-                elif isinstance(node, ast.While):
-                    settled = self._settled_edges(node.test, held, loop)
-                elif kind == "stmt":
-                    held = self._rebind(node, held, spawn)
-                if pos + 1 < len(block.events):
-                    _push(bid, pos + 1, held, repeated)
-                    continue
-            normal = [succ for succ in block.succs if (bid, succ) not in cfg.exc_edges]
+                checked = self._checked_counters(event, held, loop)
+                may_raise |= event.has_call
+            if done:
+                continue
+            normal = [succ for succ in block.succs if succ not in handlers]
             for idx, succ in enumerate(normal):
-                if idx > 1 or not settled[idx]:
-                    _push(succ, 0, held, repeated)
+                if idx > 1:
+                    _push(succ, held, repeated)
+                elif not settled[idx]:
+                    _push(succ, held | checked[idx], repeated)
             if repeated:
                 # A task that is still running after an exception between spawn and drain is
                 # ignored, so exception edges only matter for finding the next spawn.
-                for succ in block.succs:
-                    if (bid, succ) in cfg.exc_edges:
-                        _push(succ, 0, held, repeated)
-        return found
+                for succ in handlers:
+                    _push(succ, held, repeated)
+        return bool(positions)
+
+
+def _enumerate_index(loop: _Loop) -> set[str]:
+    """Return the name that counts the iterations of `for index, item in enumerate(...)`."""
+    if (
+        isinstance(loop.iter, ast.Call)
+        and expr_to_dotted(loop.iter.func) == "enumerate"
+        and isinstance(loop.target, ast.Tuple)
+    ):
+        return _target_keys(loop.target.elts[0])
+    return set()
+
+
+def _incremented(node: ast.AST) -> set[str]:
+    """Return the names that the statement *node* adds to."""
+    if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add):
+        return _target_keys(node.target)
+    return set()
 
 
 def _is_bound(expr: ast.expr) -> bool:
