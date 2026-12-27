@@ -299,21 +299,31 @@ def _find_asyncio_import_offset(
 
 def _walk_own_async_fn(
     fn_node: ast.AsyncFunctionDef,
-) -> tuple[list[tuple[ast.Call, ast.AST | None]], list[ast.ExceptHandler]]:
-    """Collect `(call, parent)` and `ExceptHandler` nodes in *fn_node*'s own async scope."""
-    calls: list[tuple[ast.Call, ast.AST | None]] = []
+) -> tuple[list[tuple[ast.Call, ast.AST | None, bool]], list[ast.ExceptHandler]]:
+    """Collect `(call, parent, can_await)` and `ExceptHandler` nodes in *fn_node*'s own scope.
+
+    `can_await` is False where an `await` would turn a sync generator expression into an async
+    generator. Its first iterator is evaluated in the enclosing scope, so it is unaffected.
+    """
+    calls: list[tuple[ast.Call, ast.AST | None, bool]] = []
     handlers: list[ast.ExceptHandler] = []
-    stack: list[tuple[ast.AST, ast.AST | None]] = [(st, fn_node) for st in fn_node.body]
+    stack: list[tuple[ast.AST, ast.AST | None, bool]] = [(st, fn_node, True) for st in fn_node.body]
     while stack:
-        cur, parent = stack.pop()
+        cur, parent, can_await = stack.pop()
         if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
             continue
         if isinstance(cur, ast.Call):
-            calls.append((cur, parent))
+            calls.append((cur, parent, can_await))
         elif isinstance(cur, ast.ExceptHandler):
             handlers.append(cur)
+        elif isinstance(cur, ast.GeneratorExp) and not any(g.is_async for g in cur.generators):
+            first = cur.generators[0]
+            stack.append((first.iter, first, can_await))
+            stack.extend((node, first, False) for node in (first.target, *first.ifs))
+            stack.extend((node, cur, False) for node in (cur.elt, *cur.generators[1:]))
+            continue
         for child in ast.iter_child_nodes(cur):
-            stack.append((child, cur))
+            stack.append((child, cur, can_await))
     return calls, handlers
 
 
@@ -366,12 +376,12 @@ def _collect_file_edits(
         fn_calls, fn_handlers = _walk_own_async_fn(afn)
         asyncio_local_shadow = asyncio_shadowed_at_mod or ("asyncio" in local_bounds)
 
-        for call, parent in fn_calls:
+        for call, parent, can_await in fn_calls:
             c_loc = (call.lineno, call.col_offset + 1)
 
             # 1. AV001: time.sleep(...) -> await asyncio.sleep(...)
             if c_loc in av001_sleep_locs and not suppressions.is_suppressed(call.lineno, "AV001"):
-                if not asyncio_local_shadow:
+                if can_await and not asyncio_local_shadow:
                     can_fix_sleep = False
                     if (
                         isinstance(call.func, ast.Name)

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -97,6 +99,62 @@ def test_fix_skips_suppressed_shadowed_multiline_and_sync_scopes(tmp_path: Path)
     rep = fix_paths([app], dry_run=False)
     assert rep.total_applied == 0
     assert app.read_text(encoding="utf-8") == original
+
+
+def test_fix_never_turns_generator_expression_into_async_generator(tmp_path: Path) -> None:
+    app = tmp_path / "comprehensions.py"
+    lines = {
+        # Awaiting here would turn the generator expression into an async generator.
+        "genexp_element": "sum(time.sleep(0) or 1 for _ in range(3))",
+        "genexp_condition": "sum(1 for _ in range(3) if not time.sleep(0))",
+        "genexp_later_iter": "sum(1 for _ in range(3) for _ in (time.sleep(0) or [1]))",
+        "genexp_nested_list": "sum(len([time.sleep(0) for _ in range(1)]) for _ in range(3))",
+        "genexp_nested_first_iter": (
+            "sum(sum(1 for _ in (time.sleep(0) or [1])) for _ in range(3))"
+        ),
+        # These run in the enclosing coroutine, or in a scope that may await.
+        "genexp_first_iter": "sum(1 for _ in (time.sleep(0) or range(3)))",
+        "genexp_in_first_iter": "sum(x for x in [time.sleep(0) or 1 for _ in range(3)])",
+        "list_comp": "sum([time.sleep(0) or 1 for _ in range(3)])",
+        "set_comp": "len({time.sleep(0) or i for i in range(3)})",
+        "dict_comp": "len({i: time.sleep(0) for i in range(3)})",
+        "async_genexp": "sum([x async for x in (time.sleep(0) or 1 async for _ in ticks())])",
+    }
+    unfixable = {name for name in lines if name.startswith("genexp_")} - {
+        "genexp_first_iter",
+        "genexp_in_first_iter",
+    }
+    app.write_text(
+        "import asyncio\nimport time\n\n"
+        "async def ticks():\n    for i in range(3):\n        yield i\n\n"
+        + "\n".join(f"async def {name}():\n    return {expr}\n" for name, expr in lines.items()),
+        encoding="utf-8",
+    )
+
+    rep = fix_paths([app])
+    assert rep.total_applied == len(lines) - len(unfixable)
+
+    updated = app.read_text(encoding="utf-8")
+    namespace: dict[str, Any] = {}
+    exec(compile(updated, str(app), "exec"), namespace)  # noqa: S102
+    for name, expr in lines.items():
+        assert (f"return {expr}\n" in updated) == (name in unfixable), name
+        assert asyncio.run(namespace[name]()) == 3, name
+
+    assert fix_paths([app]).total_applied == 0
+
+
+def test_fix_event_loop_lookup_inside_generator_expression(tmp_path: Path) -> None:
+    app = tmp_path / "loop_lookup.py"
+    app.write_text(
+        "import asyncio\n\n"
+        "async def handler():\n"
+        "    return all(asyncio.get_event_loop() for _ in range(3))\n",
+        encoding="utf-8",
+    )
+
+    assert fix_paths([app]).total_applied == 1
+    assert "all(asyncio.get_running_loop() for _ in range(3))" in app.read_text(encoding="utf-8")
 
 
 def test_apply_text_edits_handles_overlap_and_syntax_error_guard() -> None:
