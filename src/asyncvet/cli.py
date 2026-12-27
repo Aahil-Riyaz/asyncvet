@@ -22,8 +22,8 @@ from asyncvet.analyzer import analyze_paths
 from asyncvet.audit import build_audit_report, format_audit
 from asyncvet.baseline import (
     BaselineError,
+    checked_entry_matcher,
     compute_baseline_status,
-    entry_was_checked,
     filter_by_baseline_detailed,
     format_baseline_status,
     load_baseline_entries,
@@ -1098,13 +1098,14 @@ def _check_once(
         )
         diagnostics = filtered.remaining
         baseline_suppressed = filtered.suppressed_count
-        unparsed = tuple(path for path, _ in report.parse_errors)
+        was_checked = checked_entry_matcher(
+            targets, root=report.root, unparsed=[path for path, _ in report.parse_errors]
+        )
         baseline_resolved = len(
             {
                 entry.fingerprint
                 for entry in entries
-                if entry.fingerprint in filtered.resolved_fingerprints
-                and entry_was_checked(entry, targets, root=report.root, unparsed=unparsed)
+                if entry.fingerprint in filtered.resolved_fingerprints and was_checked(entry)
             }
         )
 
@@ -1211,11 +1212,8 @@ def _cmd_baseline(args: argparse.Namespace) -> int:
             entries,
             baseline_path=baseline_path,
             root=report.root,
-            was_checked=lambda entry: entry_was_checked(
-                entry,
-                targets,
-                root=report.root,
-                unparsed=[path for path, _ in report.parse_errors],
+            was_checked=checked_entry_matcher(
+                targets, root=report.root, unparsed=[path for path, _ in report.parse_errors]
             ),
         )
         if getattr(args, "json", False):

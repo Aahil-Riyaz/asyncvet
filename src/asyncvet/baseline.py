@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
@@ -397,24 +398,36 @@ def load_baseline(path: Path) -> frozenset[str]:
     return frozenset(entry.fingerprint for entry in load_baseline_entries(path))
 
 
-def entry_was_checked(
-    entry: BaselineEntry,
-    targets: Sequence[Path],
+def _lexical_prefix(path: str) -> str:
+    """Normalize *path* without filesystem access, ending in one separator."""
+    return os.path.normcase(os.path.normpath(path)).rstrip(os.sep) + os.sep
+
+
+def checked_entry_matcher(
+    targets: Iterable[Path],
     *,
     root: Path,
     unparsed: Iterable[Path] = (),
-) -> bool:
-    """Return whether a scan of *targets* covers the file of *entry*.
+) -> Callable[[BaselineEntry], bool]:
+    """Return a predicate telling whether a scan of *targets* covers the file of an entry.
 
     Files that could not be parsed are not covered. Deleted files are covered when
     they were under a target. Entries without a file are always covered.
+
+    Entry paths come from the baseline file, so they are only compared as text.
     """
-    if not entry.file:
-        return True
-    path = (root / entry.file).resolve()
-    if any(path == skipped.resolve() for skipped in unparsed):
-        return False
-    return any(path.is_relative_to(target.resolve()) for target in targets)
+    root_text = str(root.resolve())
+    covered = {_lexical_prefix(str(target.resolve())) for target in targets}
+    lengths = {len(prefix) for prefix in covered}
+    skipped = {_lexical_prefix(str(path.resolve())) for path in unparsed}
+
+    def was_checked(entry: BaselineEntry) -> bool:
+        if not entry.file:
+            return True
+        path = _lexical_prefix(os.path.join(root_text, entry.file))
+        return path not in skipped and any(path[:length] in covered for length in lengths)
+
+    return was_checked
 
 
 def _suppress_unchanged_first(

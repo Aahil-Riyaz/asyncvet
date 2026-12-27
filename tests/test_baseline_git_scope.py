@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -10,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from asyncvet.baseline import load_baseline
+from asyncvet.baseline import BaselineEntry, checked_entry_matcher, load_baseline
 from asyncvet.cli import main
 
 HEADER = "import time\n\nasync def worker():\n"
@@ -192,3 +193,65 @@ def test_legacy_fingerprints_work_in_git_scope(
     args = [".", "--baseline", "legacy.json", "--staged", "--diff-scope", "lines", "--no-cache"]
     rc, lines, summary = _check(capsys, *args)
     assert (rc, lines, summary["baselined_resolved"]) == (1, [5], 0)
+
+
+@pytest.mark.parametrize(
+    "file",
+    ["a\x00b.py", "a" * 40_000, "a/" * 20_000, "//192.0.2.1/share/x.py", "C:/x.py", "\ud800.py"],
+    ids=["nul", "long", "deep", "network", "absolute", "surrogate"],
+)
+def test_entry_paths_never_reach_the_filesystem(
+    repo: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    file: str,
+) -> None:
+    entries = [{"fingerprint": "gone", "rule_id": "AV001", "file": file}]
+    (repo / "odd.json").write_text(json.dumps({"entries": entries}), encoding="utf-8")
+    real_resolve = Path.resolve
+
+    def resolve(path: Path, strict: bool = False) -> Path:
+        assert file not in path.as_posix()
+        return real_resolve(path, strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    # The file is outside app.py, so a scan of app.py does not resolve the entry.
+    rc, _, summary = _check(capsys, "app.py", "--baseline", "odd.json", "--no-cache")
+    assert (rc, summary["baselined_resolved"]) == (1, 0)
+    assert main(["baseline", "status", "app.py", "--baseline", "odd.json", "--json"]) == 0
+
+
+def test_partial_scan_resolves_each_target_once(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 0
+    real_resolve = Path.resolve
+
+    def resolve(path: Path, strict: bool = False) -> Path:
+        nonlocal calls
+        calls += 1
+        return real_resolve(path, strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve)
+    targets = [repo / f"m{i}.py" for i in range(20)]
+    was_checked = checked_entry_matcher(targets, root=repo, unparsed=[repo / "m1.py"])
+    entries = [BaselineEntry("fp", "AV001", f"m{i}.py", "", None, "") for i in range(200)]
+    assert [e.file for e in entries if was_checked(e)] == [f"m{i}.py" for i in range(20) if i != 1]
+    assert calls <= len(targets) + 2
+
+
+def test_target_prefixes_match_whole_path_segments(repo: Path) -> None:
+    was_checked = checked_entry_matcher([repo / "pkg"], root=repo)
+
+    def checked(file: str) -> bool:
+        return was_checked(BaselineEntry("fp", "AV001", file, "", None, ""))
+
+    assert checked("pkg/a.py")
+    assert checked("pkg")
+    assert checked("other/../pkg/a.py")
+    assert checked((repo.resolve() / "pkg" / "a.py").as_posix())
+    assert checked("")
+    assert not checked("pkg2/a.py")
+    assert not checked("pkg/../a.py")
+    if os.name == "nt":
+        assert checked("PKG/A.py")
