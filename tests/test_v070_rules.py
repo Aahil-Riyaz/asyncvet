@@ -451,6 +451,147 @@ async def maybe_join(task, flag) -> None:
 """
 
 _AV025_UNSETTLED = {
+    "enumerate_break": """
+async def f(items, flag: bool, names):
+    ts = [asyncio.create_task(work()) for _ in items]
+    for t in ts:
+        t.cancel()  # BAD
+    for i, t in enumerate(ts):
+        if flag:
+            break
+        with contextlib.suppress(asyncio.CancelledError):
+            await t
+""",
+    "enumerate_awaits_other": """
+async def f(items, flag: bool, names):
+    ts = [asyncio.create_task(work()) for _ in items]
+    for t in ts:
+        t.cancel()  # BAD
+    for i, t in enumerate(ts):
+        await work()
+""",
+    "enumerate_slice": """
+async def f(items, flag: bool, names):
+    ts = [asyncio.create_task(work()) for _ in items]
+    for t in ts:
+        t.cancel()  # BAD
+    for i, t in enumerate(ts[1:]):
+        with contextlib.suppress(asyncio.CancelledError):
+            await t
+""",
+    "zip_slice": """
+async def f(items, flag: bool, names):
+    ts = [asyncio.create_task(work()) for _ in items]
+    for t in ts:
+        t.cancel()  # BAD
+    for t, name in zip(ts, names[:1]):
+        with contextlib.suppress(asyncio.CancelledError):
+            await t
+""",
+    "zip_named_slice": """
+async def f(items, flag: bool, names):
+    ts = [asyncio.create_task(work()) for _ in items]
+    for t in ts:
+        t.cancel()  # BAD
+    short = names[1:]
+    for t, name in zip(ts, short):
+        with contextlib.suppress(asyncio.CancelledError):
+            await t
+""",
+    "zip_literal": """
+async def f(items, flag: bool, names):
+    ts = [asyncio.create_task(work()) for _ in items]
+    for t in ts:
+        t.cancel()  # BAD
+    for t, name in zip(ts, ('a', 'b')):
+        with contextlib.suppress(asyncio.CancelledError):
+            await t
+""",
+    "zip_filtered": """
+async def f(items, flag: bool, names):
+    ts = [asyncio.create_task(work()) for _ in items]
+    for t in ts:
+        t.cancel()  # BAD
+    for t, name in zip(ts, [n for n in names if n]):
+        with contextlib.suppress(asyncio.CancelledError):
+            await t
+""",
+    "zip_short_range": """
+async def f(items, flag: bool, names):
+    ts = [asyncio.create_task(work()) for _ in items]
+    for t in ts:
+        t.cancel()  # BAD
+    for t, i in zip(ts, range(len(ts) - 1)):
+        with contextlib.suppress(asyncio.CancelledError):
+            await t
+""",
+    "range_other_length": """
+async def f(items, flag: bool, names):
+    ts = [asyncio.create_task(work()) for _ in items]
+    for t in ts:
+        t.cancel()  # BAD
+    for i in range(len(names)):
+        with contextlib.suppress(asyncio.CancelledError):
+            await ts[i]
+""",
+    "range_shorter": """
+async def f(items, flag: bool, names):
+    ts = [asyncio.create_task(work()) for _ in items]
+    for t in ts:
+        t.cancel()  # BAD
+    for i in range(len(ts) - 1):
+        with contextlib.suppress(asyncio.CancelledError):
+            await ts[i]
+""",
+    "range_other_index": """
+async def f(items, flag: bool, names):
+    ts = [asyncio.create_task(work()) for _ in items]
+    for t in ts:
+        t.cancel()  # BAD
+    for i in range(len(ts)):
+        j = 0
+        with contextlib.suppress(asyncio.CancelledError):
+            await ts[j]
+""",
+    "range_index_changed": """
+async def f(items, flag: bool, names):
+    ts = [asyncio.create_task(work()) for _ in items]
+    for t in ts:
+        t.cancel()  # BAD
+    for i in range(len(ts)):
+        i = 0
+        with contextlib.suppress(asyncio.CancelledError):
+            await ts[i]
+""",
+    "range_collection_shrinks": """
+async def f(items, flag: bool, names):
+    ts = [asyncio.create_task(work()) for _ in items]
+    for t in ts:
+        t.cancel()  # BAD
+    for i in range(len(ts)):
+        ts.pop()
+        with contextlib.suppress(asyncio.CancelledError):
+            await ts[i]
+""",
+    "range_conditional": """
+async def f(items, flag: bool, names):
+    ts = [asyncio.create_task(work()) for _ in items]
+    for t in ts:
+        t.cancel()  # BAD
+    for i in range(len(ts)):
+        if flag:
+            await ts[i]
+""",
+    "stale_index": """
+async def f(ts: list[asyncio.Task], i: int):
+    await ts[i]
+    i += 1
+    t = asyncio.create_task(work())
+    ts = [t]
+    t.cancel()  # BAD
+    i = 1
+    await ts[i]
+""",
     "conditional_await": """
 async def f(t: asyncio.Task, should_join: bool):
     t.cancel()  # BAD
@@ -680,6 +821,112 @@ async def f(t: asyncio.Task):
 }
 
 _AV025_SETTLED = {
+    "enumerate_loop": """
+async def f(items, flag: bool, names):
+    ts = [asyncio.create_task(work()) for _ in items]
+    for t in ts:
+        t.cancel()
+    for i, t in enumerate(ts):
+        with contextlib.suppress(asyncio.CancelledError):
+            await t
+""",
+    "enumerate_as_completed": """
+async def f(items, flag: bool, names):
+    ts = [asyncio.create_task(work()) for _ in items]
+    for t in ts:
+        t.cancel()
+    for i, t in enumerate(asyncio.as_completed(ts)):
+        with contextlib.suppress(asyncio.CancelledError):
+            await t
+""",
+    "zip_loop": """
+async def f(items, flag: bool, names):
+    ts = [asyncio.create_task(work()) for _ in items]
+    for t in ts:
+        t.cancel()
+    for t, name in zip(ts, names):
+        with contextlib.suppress(asyncio.CancelledError):
+            await t
+""",
+    "enumerate_zip_loop": """
+async def f(items, flag: bool, names):
+    ts = [asyncio.create_task(work()) for _ in items]
+    for t in ts:
+        t.cancel()
+    for i, (name, t) in enumerate(zip(names, ts), 1):
+        with contextlib.suppress(asyncio.CancelledError):
+            await t
+""",
+    "zip_strict_slice": """
+async def f(items, flag: bool, names):
+    ts = [asyncio.create_task(work()) for _ in items]
+    for t in ts:
+        t.cancel()
+    for t, name in zip(ts, names[:2], strict=True):
+        with contextlib.suppress(asyncio.CancelledError):
+            await t
+""",
+    "zip_appended_names": """
+async def f(items, flag: bool, names):
+    ts = [asyncio.create_task(work()) for _ in items]
+    for t in ts:
+        t.cancel()
+    labels = []
+    for item in items:
+        labels.append(str(item))
+    for t, label in zip(ts, labels):
+        with contextlib.suppress(asyncio.CancelledError):
+            await t
+""",
+    "zip_same_range": """
+async def f(items, flag: bool, names):
+    ts = [asyncio.create_task(work()) for _ in items]
+    for t in ts:
+        t.cancel()
+    for t, i in zip(ts, range(len(ts))):
+        with contextlib.suppress(asyncio.CancelledError):
+            await t
+""",
+    "range_index_loop": """
+async def f(items, flag: bool, names):
+    ts = [asyncio.create_task(work()) for _ in items]
+    for t in ts:
+        t.cancel()
+    for i in range(len(ts)):
+        with contextlib.suppress(asyncio.CancelledError):
+            await ts[i]
+""",
+    "range_index_alias": """
+async def f(items, flag: bool, names):
+    ts = [asyncio.create_task(work()) for _ in items]
+    for t in ts:
+        t.cancel()
+    for i in range(len(ts)):
+        if ts[i].done():
+            continue
+        current = ts[i]
+        with contextlib.suppress(asyncio.CancelledError):
+            await current
+""",
+    "zip_equal_literals": """
+async def f():
+    ts = [asyncio.create_task(work()), asyncio.create_task(work())]
+    for t in ts:
+        t.cancel()
+    for t, name in zip(ts, ("a", "b")):
+        with contextlib.suppress(asyncio.CancelledError):
+            await t
+""",
+    "zip_same_slice": """
+async def f(items):
+    first = items[:3]
+    ts = [asyncio.create_task(work()) for _ in first]
+    for t in ts:
+        t.cancel()
+    for t, item in zip(ts, first):
+        with contextlib.suppress(asyncio.CancelledError):
+            await t
+""",
     "suppressed_await": """
 async def f(t: asyncio.Task):
     t.cancel()
@@ -1004,6 +1251,18 @@ def test_av025_optional_aliases_do_not_multiply_paths(tmp_path: Path) -> None:
     code = f"{_AV025_PRELUDE}\nasync def f(c, t: asyncio.Task):\n    t.cancel()\n{branches}"
     assert len(_eval(tmp_path, code, rule_id="AV025")) == 1
     assert _eval(tmp_path, code + "    await t\n", rule_id="AV025") == []
+
+
+@pytest.mark.parametrize("depth", [20, 150, 600])
+def test_av025_follows_long_coroutine_chains(tmp_path: Path, depth: int) -> None:
+    chain = "".join(f"async def f{i}(t):\n    await f{i + 1}(t)\n\n" for i in range(depth))
+    code = (
+        f"{_AV025_PRELUDE}\n{chain}async def f{depth}(t):\n    {{}}\n\n"
+        "async def main():\n    t = asyncio.create_task(work())\n    t.cancel()\n    await f0(t)\n"
+    )
+    assert _eval(tmp_path, code.format("await t"), rule_id="AV025") == []
+    unsettled = _eval(tmp_path, code.format("await work()"), rule_id="AV025")
+    assert len(unsettled) == (1 if depth == 20 else 0)
 
 
 def test_av025_cold_and_warm_cache_agree(tmp_path: Path) -> None:

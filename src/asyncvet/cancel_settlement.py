@@ -24,6 +24,7 @@ Fact = tuple[str, bool]
 _NESTED_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
 _COMPREHENSIONS = (ast.ListComp, ast.SetComp, ast.GeneratorExp)
 _ADD_METHODS = frozenset({"add", "append", "appendleft", "extend", "insert", "update"})
+_REMOVE_METHODS = frozenset({"clear", "discard", "pop", "popleft", "remove"})
 _COPY_CALLS = frozenset({"frozenset", "list", "reversed", "set", "sorted", "tuple"})
 _CONTAINER_TYPES = frozenset(
     {
@@ -50,6 +51,8 @@ _RAISED = frozenset({"CancelledError", "Exception"})
 # Separate aliases in independent branches multiply. The search gives up when it needs more
 # alternatives, or more states before one event, than this.
 _MAX_ALTERNATIVES = 64
+# A task passed through more project coroutines than this is assumed to be settled.
+_MAX_CALL_DEPTH = 32
 
 
 class _TooManyAlternatives(Exception):
@@ -164,6 +167,8 @@ def _names_in(expr: ast.AST) -> Names:
     """Return the names that together hold the tasks *expr* evaluates to."""
     if isinstance(expr, (ast.Name, ast.Attribute)):
         return _target_names(expr)
+    if isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Name):
+        return frozenset(f"{owner}[{expr.slice.id}]" for owner in _target_names(expr.value))
     if isinstance(expr, (ast.List, ast.Set, ast.Tuple)):
         return _NO_NAMES.union(*(_names_in(elt) for elt in expr.elts))
     if isinstance(expr, ast.Dict):
@@ -193,6 +198,11 @@ def _names_in(expr: ast.AST) -> Names:
         ):
             return _names_in(expr.args[1])
     return _NO_NAMES
+
+
+def _whole_names_in(expr: ast.AST) -> Names:
+    """Return `_names_in` without elements such as `tasks[i]`, whose index can change."""
+    return frozenset(name for name in _names_in(expr) if "[" not in name)
 
 
 def _keeps_running(test: ast.expr, element: Names) -> bool:
@@ -234,6 +244,141 @@ def _waited(expr: ast.AST, mod: ModuleInfo) -> ast.expr | None:
     ):
         return expr.args[0]
     return None
+
+
+def _builtin_call(expr: ast.AST, mod: ModuleInfo) -> str:
+    """Return the name when *expr* calls a plain name that the module does not import."""
+    if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+        return "" if expr.func.id in mod.imports else expr.func.id
+    return ""
+
+
+def _indexed_collection(expr: ast.AST, mod: ModuleInfo) -> ast.expr | None:
+    """Return `x` when *expr* is `range(len(x))`."""
+    if isinstance(expr, ast.Call) and _builtin_call(expr, mod) == "range" and len(expr.args) == 1:
+        size = expr.args[0]
+        if isinstance(size, ast.Call) and _builtin_call(size, mod) == "len" and size.args:
+            return size.args[0]
+    return None
+
+
+def _keeps_elements(body: list[ast.stmt], collection: str, index: str) -> bool:
+    """Return whether `collection[index]` is the same element throughout *body*."""
+    fixed = {collection, collection.partition(".")[0], index}
+    for node in _own_nodes(*body):
+        if isinstance(node, (ast.Name, ast.Attribute)) and not isinstance(node.ctx, ast.Load):
+            if expr_to_dotted(node) in fixed:
+                return False
+        elif isinstance(node, ast.Subscript) and not isinstance(node.ctx, ast.Load):
+            if expr_to_dotted(node.value) == collection:
+                return False
+        elif (
+            isinstance(node, ast.Call)
+            and _method(node) in _ADD_METHODS | _REMOVE_METHODS | {"reverse", "sort"}
+            and isinstance(node.func, ast.Attribute)
+            and expr_to_dotted(node.func.value) == collection
+        ):
+            return False
+    return True
+
+
+@dataclass(frozen=True, slots=True)
+class _Extent:
+    """What the source shows about the number of elements of an iterable."""
+
+    origin: str
+    exact: int | None = None
+    at_most: int | None = None
+    shortened: bool = False
+
+
+def _extent(expr: ast.expr, node: ast.AST, mod: ModuleInfo, depth: int = 0) -> _Extent:
+    """Describe the length of *expr*, following names that *node* binds once."""
+    unknown = _Extent(ast.dump(expr))
+    shortened = replace(unknown, shortened=True)
+    if depth > 8:
+        return unknown
+
+    def _of(inner: ast.expr) -> _Extent:
+        return _extent(inner, node, mod, depth + 1)
+
+    def _exactly(count: int) -> _Extent:
+        return replace(unknown, exact=count, at_most=count)
+
+    if isinstance(expr, ast.Name):
+        return _name_extent(expr, unknown, node, _of)
+    if isinstance(expr, (ast.List, ast.Tuple)):
+        starred = any(isinstance(elt, ast.Starred) for elt in expr.elts)
+        return unknown if starred else _exactly(len(expr.elts))
+    if isinstance(expr, ast.Set):
+        return replace(shortened, at_most=len(expr.elts))
+    if isinstance(expr, ast.Dict):
+        return unknown if None in expr.keys else _exactly(len(expr.keys))
+    if isinstance(expr, (*_COMPREHENSIONS, ast.DictComp)):
+        if len(expr.generators) != 1:
+            return unknown
+        source = _of(expr.generators[0].iter)
+        if expr.generators[0].ifs or isinstance(expr, ast.SetComp):
+            return replace(shortened, at_most=source.at_most)
+        return source
+    if isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Slice):
+        lower, upper, step = expr.slice.lower, expr.slice.upper, expr.slice.step
+        if lower is None and upper is None and (step is None or ast.unparse(step) == "-1"):
+            return _of(expr.value)
+        if lower is None and isinstance(upper, ast.Constant) and isinstance(upper.value, int):
+            return replace(shortened, at_most=upper.value)
+        return shortened
+    if isinstance(expr, ast.Call):
+        if _method(expr) in {"copy", "items", "keys", "values"} and not expr.args:
+            assert isinstance(expr.func, ast.Attribute)
+            return _of(expr.func.value)
+        if _resolve(expr.func, mod) == "itertools.islice":
+            return shortened
+        called = _builtin_call(expr, mod)
+        if called in {"filter", "frozenset", "set"}:
+            return shortened
+        if called == "range":
+            collection = _indexed_collection(expr, mod)
+            if collection is not None:
+                return _of(collection)
+            size = expr.args[0] if len(expr.args) == 1 else None
+            if isinstance(size, ast.Constant) and isinstance(size.value, int):
+                return _exactly(max(size.value, 0))
+            return unknown if isinstance(size, (ast.Name, ast.Attribute)) else shortened
+        if called in _COPY_CALLS | {"enumerate"} and expr.args:
+            return _of(expr.args[0])
+    return unknown
+
+
+def _name_extent(
+    name: ast.Name, unknown: _Extent, node: ast.AST, extent_of: Callable[[ast.expr], _Extent]
+) -> _Extent:
+    stores = 0
+    values: list[ast.expr] = []
+    grows = False
+    for sub in _own_nodes(*getattr(node, "body", ())):
+        if isinstance(sub, ast.Name) and sub.id == name.id and isinstance(sub.ctx, ast.Store):
+            stores += 1
+        elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
+            if expr_to_dotted(sub.func.value) == name.id:
+                if sub.func.attr in _REMOVE_METHODS:
+                    return replace(unknown, shortened=True)
+                grows |= sub.func.attr in _ADD_METHODS
+        elif isinstance(sub, (ast.Assign, ast.AnnAssign)) and sub.value is not None:
+            targets = sub.targets if isinstance(sub, ast.Assign) else [sub.target]
+            if any(isinstance(target, ast.Name) and target.id == name.id for target in targets):
+                values.append(sub.value)
+    return extent_of(values[0]) if stores == len(values) == 1 and not grows else unknown
+
+
+def _can_end_first(other: ast.expr, tasks: ast.expr, node: ast.AST, mod: ModuleInfo) -> bool:
+    """Return whether the source shows that *other* can have fewer elements than *tasks*."""
+    short, full = _extent(other, node, mod), _extent(tasks, node, mod)
+    if short.origin == full.origin:
+        return False
+    if short.exact is not None:
+        return full.at_most is None or full.at_most > short.exact
+    return short.shortened
 
 
 def _reduce(held: Held, settled: Names) -> Held | None:
@@ -403,6 +548,7 @@ class CancelSettlement:
         self._active_loops: set[int] = set()
         self._drained: dict[tuple[int, frozenset[int]], Names] = {}
         self._joins: dict[tuple[str, str], bool] = {}
+        self._call_depth = 0
         self.graph = self._graph(fn, node, mod)
 
     def _graph(
@@ -452,7 +598,8 @@ class CancelSettlement:
     def _settled_by(self, value: ast.expr, graph: _Graph) -> Names:
         """Return the names whose tasks are finished, or owned elsewhere, after `await value`."""
         if not isinstance(value, ast.Call):
-            return _names_in(value) if isinstance(value, (ast.Name, ast.Attribute)) else _NO_NAMES
+            single = isinstance(value, (ast.Name, ast.Attribute, ast.Subscript))
+            return _names_in(value) if single else _NO_NAMES
         name = _resolve(value.func, graph.mod).replace("asyncio.tasks.", "asyncio.")
         if name == "asyncio.gather":
             return _NO_NAMES.union(*(_names_in(arg) for arg in value.args))
@@ -525,16 +672,21 @@ class CancelSettlement:
     def _settles_param(self, fn: FunctionInfo, mod: ModuleInfo, param: str) -> bool:
         key = (fn.qualname, param)
         if key not in self._joins:
+            if self._call_depth >= _MAX_CALL_DEPTH:
+                return True
             self._joins[key] = False
             if fn.node is not None:
                 graph = self._graph(fn, fn.node, mod)
                 start = (graph.cfg.entry_id, 0)
+                self._call_depth += 1
                 try:
                     self._joins[key] = not self._escapes(
                         graph, start, frozenset({frozenset({param})}), frozenset()
                     )
                 except _TooManyAlternatives:
                     self._joins[key] = True
+                finally:
+                    self._call_depth -= 1
         return self._joins[key]
 
     # -- Statement effects ----------------------------------------------------------------
@@ -667,7 +819,7 @@ class CancelSettlement:
             return all(t for t, _ in edges), any(f for _, f in edges)
         single = {name for alt in held if len(alt) == 1 for name in alt}
         if isinstance(test, ast.Call) and isinstance(test.func, ast.Attribute):
-            if expr_to_dotted(test.func.value) in single:
+            if _names_in(test.func.value) & single:
                 finished = test.func.attr in {"cancelled", "done"}
                 return finished, test.func.attr == "cancel"
             return False, False
@@ -676,9 +828,40 @@ class CancelSettlement:
         impossible = [any((f, not v) in known for f, v in _facts(test, o)) for o in (True, False)]
         return impossible[0], impossible[1]
 
-    def _loop_settles(self, graph: _Graph, bid: int, loop: ast.For | ast.AsyncFor) -> Names:
-        """Return the container names whose tasks are settled once *loop* is exhausted."""
-        iterable: ast.expr = loop.iter
+    def _elements(
+        self, iterable: ast.expr, target: ast.expr, loop: ast.For | ast.AsyncFor, graph: _Graph
+    ) -> list[tuple[Names, Names]]:
+        """Return pairs of collection names and the names that hold their current element.
+
+        A collection is left out when the loop can end before it reaches every element.
+        """
+        call = _builtin_call(iterable, graph.mod)
+        if isinstance(iterable, ast.Call) and isinstance(target, ast.Tuple):
+            args, targets = iterable.args, target.elts
+            starred = any(isinstance(item, ast.Starred) for item in (*args, *targets))
+            if call == "enumerate" and args and len(targets) == 2 and not starred:
+                return self._elements(args[0], targets[1], loop, graph)
+            if call == "zip" and len(args) == len(targets) and not starred:
+                strict = _argument(iterable, "strict")
+                same_size = isinstance(strict, ast.Constant) and strict.value is True
+                return [
+                    pair
+                    for arg, item in zip(args, targets, strict=True)
+                    if same_size
+                    or not any(
+                        _can_end_first(other, arg, graph.node, graph.mod)
+                        for other in args
+                        if other is not arg
+                    )
+                    for pair in self._elements(arg, item, loop, graph)
+                ]
+        indexed = _indexed_collection(iterable, graph.mod)
+        if indexed is not None and isinstance(target, ast.Name):
+            return [
+                (frozenset({name}), frozenset({f"{name}[{target.id}]"}))
+                for name in _target_names(indexed)
+                if _keeps_elements(loop.body, name, target.id)
+            ]
         if (
             isinstance(iterable, ast.Call)
             and _resolve(iterable.func, graph.mod) == "asyncio.as_completed"
@@ -686,28 +869,37 @@ class CancelSettlement:
             and _argument(iterable, "timeout") is None
         ):
             iterable = iterable.args[0]
-            if isinstance(loop, ast.AsyncFor):
-                return _names_in(iterable)
-        names = _names_in(iterable)
-        target: ast.expr = loop.target
         if _method(iterable) == "items" and isinstance(target, ast.Tuple):
             target = target.elts[-1]
-        element = _target_names(target)
-        if not names or not element:
-            return _NO_NAMES
+        names, element = _names_in(iterable), _target_names(target)
+        return [(names, element)] if names and element else []
+
+    def _loop_settles(self, graph: _Graph, bid: int, loop: ast.For | ast.AsyncFor) -> Names:
+        """Return the container names whose tasks are settled once *loop* is exhausted."""
+        iterable = loop.iter
+        if (
+            isinstance(loop, ast.AsyncFor)
+            and isinstance(iterable, ast.Call)
+            and _resolve(iterable.func, graph.mod) == "asyncio.as_completed"
+            and iterable.args
+            and _argument(iterable, "timeout") is None
+        ):
+            return _names_in(iterable.args[0])
         if id(loop) in self._active_loops:
             return _NO_NAMES
         key = (id(loop), frozenset(self._active_loops))
         if key not in self._drained:
-            self._active_loops.add(id(loop))
+            settled = _NO_NAMES
             body = graph.cfg.blocks[bid].succs[0]
+            self._active_loops.add(id(loop))
             try:
-                escapes = self._escapes(
-                    graph, (body, 0), frozenset({element}), frozenset(), stop=loop
-                )
+                for names, element in self._elements(iterable, loop.target, loop, graph):
+                    held = frozenset({element})
+                    if not self._escapes(graph, (body, 0), held, frozenset(), stop=loop):
+                        settled |= names
             finally:
                 self._active_loops.discard(id(loop))
-            self._drained[key] = _NO_NAMES if escapes else names
+            self._drained[key] = settled
         return self._drained[key]
 
     def _escapes(
@@ -833,7 +1025,8 @@ class CancelSettlement:
 
         def _is_task(value: ast.AST) -> bool:
             return (isinstance(value, ast.Call) and self.is_task_factory(value)) or bool(
-                _names_in(value) & state.tasks and isinstance(value, (ast.Name, ast.Attribute))
+                _whole_names_in(value) & state.tasks
+                and isinstance(value, (ast.Name, ast.Attribute))
             )
 
         def _holds_tasks(value: ast.AST) -> bool:
@@ -848,7 +1041,7 @@ class CancelSettlement:
                 return any(map(_is_task, value.values))
             if isinstance(value, ast.DictComp):
                 return _is_task(value.value)
-            return bool(_names_in(value) & state.containers)
+            return bool(_whole_names_in(value) & state.containers)
 
         for root in _event_roots(kind, node):
             for sub in _own_nodes(root):
@@ -866,7 +1059,7 @@ class CancelSettlement:
                     ):
                         containers |= owner
                         done -= owner
-                        added = [_names_in(arg) for arg in sub.args]
+                        added = [_whole_names_in(arg) for arg in sub.args]
                         for name in owner:
                             # Names that made up the collection now need the added tasks too.
                             held = frozenset(alt for holder, alt in holders if holder == name)
@@ -880,12 +1073,12 @@ class CancelSettlement:
             for targets, value in _assignments(root):
                 for target in targets:
                     names = _target_names(target)
-                    source: Names = _names_in(value)
+                    source: Names = _whole_names_in(value)
                     waited = (
                         _waited(value.value, graph.mod) if isinstance(value, ast.Await) else None
                     )
                     if waited is not None:
-                        source = _names_in(waited)
+                        source = _whole_names_in(waited)
                         if isinstance(target, ast.Tuple) and len(target.elts) == 2 and source:
                             finished, names = map(_target_names, target.elts)
                             containers |= names | finished
@@ -895,7 +1088,7 @@ class CancelSettlement:
                     elif _is_task(value):
                         tasks |= names
                         if isinstance(value, ast.Call) and isinstance(value.func, ast.Attribute):
-                            source |= _names_in(value.func.value) & graph.group_vars
+                            source |= _whole_names_in(value.func.value) & graph.group_vars
                     elif _holds_tasks(value):
                         containers |= names
                     if source and source <= state.done:
@@ -904,7 +1097,7 @@ class CancelSettlement:
                         held = state.held(source) if source else frozenset()
                         _define(name, frozenset(alt for alt in held if not alt & bound))
         if kind == "loop_head" and isinstance(node, (ast.For, ast.AsyncFor)):
-            source = _names_in(node.iter)
+            source = _whole_names_in(node.iter)
             target = node.target
             if _method(node.iter) == "items" and isinstance(target, ast.Tuple):
                 target = target.elts[-1]
