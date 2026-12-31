@@ -41,6 +41,9 @@ _Edges = tuple[bool, bool]
 # does both between two spawns is bounded, in either order.
 _COUNTED = "+"
 _CHECKED = "?"
+# Marks a local name whose true or false value proves the held tasks bounded.
+_IF_TRUE = "true:"
+_IF_FALSE = "false:"
 
 
 def _own_nodes(*roots: ast.AST | None) -> Iterator[ast.AST]:
@@ -559,6 +562,19 @@ class LoopFanoutProver:
                 for sub in _own_nodes(node.test)
                 if isinstance(sub, ast.Name)
             }
+            flags = {
+                key: node.value
+                for node in nodes
+                if isinstance(node, (ast.Assign, ast.AnnAssign))
+                for target in _targets(node)
+                for key in _target_keys(target) & tested
+            }
+            tested |= {
+                sub.id
+                for value in flags.values()
+                for sub in _own_nodes(value)
+                if isinstance(sub, ast.Name)
+            }
             counters = frozenset(tested & {key for node in nodes for key in _incremented(node)})
             acquires = self._loop_acquires(nodes, fresh)
             self._loops[loop] = _LoopInfo(
@@ -568,6 +584,7 @@ class LoopFanoutProver:
                 acquires=acquires,
                 counters=counters,
                 relevant=counters
+                | flags.keys()
                 | _enumerate_index(loop)
                 | {f"{key}.acquire".lstrip(".") for key in acquires},
             )
@@ -734,6 +751,9 @@ class LoopFanoutProver:
         """Return whether *expr* is the size of a held collection or a counted loop counter."""
         if isinstance(expr, ast.NamedExpr):
             return self._is_size(expr.value, held, loop)
+        if isinstance(expr, ast.BinOp):
+            inner = _without_offset(expr)
+            return inner is not expr and self._is_size(inner, held, loop)
         if isinstance(expr, ast.Call):
             return (
                 isinstance(expr.func, ast.Name)
@@ -746,6 +766,7 @@ class LoopFanoutProver:
         return expr.id in _enumerate_index(loop) or _COUNTED + expr.id in held
 
     def _size_is_reset(self, expr: ast.AST, loop: _Loop) -> bool:
+        expr = _without_offset(expr)
         keys = {expr_to_dotted(arg) for arg in expr.args} if isinstance(expr, ast.Call) else set()
         if isinstance(expr, ast.Name):
             keys = {expr.id}
@@ -763,8 +784,11 @@ class LoopFanoutProver:
             if isinstance(test.op, ast.And):
                 return any(t for t, _ in edges), all(f for _, f in edges)
             return all(t for t, _ in edges), any(f for _, f in edges)
+        if isinstance(test, ast.NamedExpr):
+            return self._settled_edges(test.value, held, loop)
         if isinstance(test, (ast.Name, ast.Attribute)):
-            return False, _held_in(test, held)
+            flag = expr_to_dotted(test) or ""
+            return _IF_TRUE + flag in held, _IF_FALSE + flag in held or _held_in(test, held)
         if isinstance(test, ast.Call):
             return (
                 isinstance(test.func, ast.Attribute)
@@ -802,6 +826,8 @@ class LoopFanoutProver:
 
         names = set(held)
         for sub in _own_nodes(node):
+            for bound in {key for target in _targets(sub) for key in _target_keys(target)}:
+                names -= {_IF_TRUE + bound, _IF_FALSE + bound}
             if isinstance(sub, (ast.Assign, ast.AnnAssign, ast.NamedExpr, ast.AugAssign)):
                 holds = _has_task(sub.value)
                 for target in _targets(sub):
@@ -854,7 +880,8 @@ class LoopFanoutProver:
             elif isinstance(node, ast.While):
                 edges = self._settled_edges(node.test, held, loop)
             elif kind == "stmt":
-                held = self._rebind(node, held, spawn)
+                flags = self._flags(node, held, loop)
+                held = self._rebind(node, held, spawn) | flags
                 for name in _incremented(node) & info.counters:
                     settled |= _CHECKED + name in held
                     held |= {_COUNTED + name}
@@ -862,6 +889,19 @@ class LoopFanoutProver:
         if shared:
             info.effects[key] = result
         return result
+
+    def _flags(self, node: ast.AST, held: frozenset[str], loop: _Loop) -> frozenset[str]:
+        """Return the marks for the names that *node* sets to the result of a size check."""
+        if not isinstance(node, (ast.Assign, ast.AnnAssign)) or node.value is None:
+            return frozenset()
+        edges = self._settled_edges(node.value, held, loop)
+        return frozenset(
+            mark + target.id
+            for target in _targets(node)
+            if isinstance(target, ast.Name)
+            for mark, settled in zip((_IF_TRUE, _IF_FALSE), edges, strict=True)
+            if settled
+        )
 
     def _checked_counters(
         self, event: _Event, held: frozenset[str], loop: _Loop
@@ -979,6 +1019,16 @@ def _incremented(node: ast.AST) -> set[str]:
     if isinstance(node, ast.AugAssign) and isinstance(node.op, ast.Add):
         return _target_keys(node.target)
     return set()
+
+
+def _without_offset(expr: ast.AST) -> ast.AST:
+    """Return `n` for `n + 1`, `1 + n` and `n - 1`, and any other expression unchanged."""
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Sub)):
+        if isinstance(expr.right, ast.Constant):
+            return expr.left
+        if isinstance(expr.left, ast.Constant) and isinstance(expr.op, ast.Add):
+            return expr.right
+    return expr
 
 
 def _is_bound(expr: ast.expr) -> bool:

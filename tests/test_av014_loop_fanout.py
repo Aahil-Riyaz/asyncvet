@@ -418,6 +418,46 @@ async def f(groups):
             for item in group:
                 tg.create_task(work(item))  # BAD
 """,
+    "stale_size_flag": """
+async def f(items, size):
+    tasks = []
+    full = len(tasks) >= size
+    for i in items:
+        tasks.append(asyncio.create_task(work(i)))  # BAD
+        if full:
+            await asyncio.gather(*tasks)
+            tasks = []
+""",
+    "size_flag_overwritten": """
+async def f(items, size, other):
+    tasks = []
+    for i in items:
+        tasks.append(asyncio.create_task(work(i)))  # BAD
+        full = len(tasks) >= size
+        full = other
+        if full:
+            await asyncio.gather(*tasks)
+            tasks = []
+""",
+    "size_flag_on_wrong_branch": """
+async def f(items, size):
+    tasks = []
+    for i in items:
+        tasks.append(asyncio.create_task(work(i)))  # BAD
+        full = len(tasks) >= size
+        if not full:
+            await asyncio.gather(*tasks)
+            tasks = []
+""",
+    "size_is_subtracted": """
+async def f(items):
+    tasks = []
+    for i in items:
+        tasks.append(asyncio.create_task(work(i)))  # BAD
+        if 100 - len(tasks) >= 10:
+            await asyncio.gather(*tasks)
+            tasks = []
+""",
 }
 
 _BOUNDED = {
@@ -705,6 +745,68 @@ async def f(items):
     async with anyio.create_task_group() as tg:
         for item in items:
             tg.start_soon(threaded, item)
+""",
+    "size_with_constant_offset": """
+async def f(items, limit):
+    ts = []
+    for n, i in enumerate(items):
+        ts.append(asyncio.create_task(work(i)))
+        if (n + 1) % limit == 0:
+            await asyncio.gather(*ts)
+            ts = []
+    n = 0
+    for i in items:
+        ts.append(asyncio.create_task(work(i)))
+        if not (1 + n) % limit:
+            await asyncio.gather(*ts)
+            ts = []
+        n += 1
+    for i in items:
+        if len(ts) + 1 > limit:
+            await asyncio.gather(*ts)
+            ts = []
+        ts.append(asyncio.create_task(work(i)))
+    for i in items:
+        ts.append(asyncio.create_task(work(i)))
+        if len(ts) - 1 == 9:
+            await asyncio.gather(*ts)
+            ts = []
+""",
+    "size_flag": """
+async def f(items, size):
+    ts = []
+    for i in items:
+        ts.append(asyncio.create_task(work(i)))
+        full = len(ts) >= size
+        if full:
+            await asyncio.gather(*ts)
+            ts = []
+    for i in items:
+        ts.append(asyncio.create_task(work(i)))
+        has_room: bool = len(ts) < size
+        if has_room:
+            continue
+        await asyncio.gather(*ts)
+        ts.clear()
+    for i in items:
+        ts.append(asyncio.create_task(work(i)))
+        if full := len(ts) >= size:
+            await asyncio.gather(*ts)
+            ts = []
+    for n, i in enumerate(items):
+        ts.append(asyncio.create_task(work(i)))
+        last = (n + 1) % size == 0
+        if last:
+            await asyncio.gather(*ts)
+            ts = []
+    n = 0
+    for i in items:
+        ts.append(asyncio.create_task(work(i)))
+        n += 1
+        last = n % size == 0
+        if last:
+            await asyncio.gather(*ts)
+            ts = []
 """,
 }
 
