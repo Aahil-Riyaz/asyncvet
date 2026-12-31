@@ -829,6 +829,26 @@ async def f(t: asyncio.Task):
     t.cancel()  # BAD
     return t.cancelled()
 """,
+    "cancel_result_checked_backwards": """
+async def f(t: asyncio.Task):
+    cancelled = t.cancel()  # BAD
+    if not cancelled:
+        await asyncio.gather(t, return_exceptions=True)
+""",
+    "cancel_result_overwritten": """
+async def f(c, t: asyncio.Task):
+    cancelled = t.cancel()  # BAD
+    cancelled = c.flag
+    if cancelled:
+        await asyncio.gather(t, return_exceptions=True)
+""",
+    "cancel_result_of_other_task": """
+async def f(t: asyncio.Task, u: asyncio.Task):
+    cancelled = u.cancel()
+    t.cancel()  # BAD
+    if cancelled:
+        await asyncio.gather(t, u, return_exceptions=True)
+""",
 }
 
 _AV025_SETTLED = {
@@ -1218,6 +1238,39 @@ async def f(loop):
     await t
     t = loop.call_later(1, print)
     t.cancel()
+""",
+    "cancel_result_in_name": """
+async def f(t: asyncio.Task):
+    cancelled = t.cancel()
+    if cancelled:
+        await asyncio.gather(t, return_exceptions=True)
+
+async def g(t: asyncio.Task):
+    cancelled: bool = t.cancel()
+    if not cancelled:
+        return
+    await asyncio.gather(t, return_exceptions=True)
+
+async def h(t: asyncio.Task):
+    if cancelled := t.cancel():
+        await asyncio.gather(t, return_exceptions=True)
+
+async def i(t: asyncio.Task | None):
+    cancelled = t is not None and t.cancel()
+    if cancelled:
+        await asyncio.gather(t, return_exceptions=True)
+
+async def j(tasks: list[asyncio.Task]):
+    for t in tasks:
+        cancelled = t.cancel()
+        if cancelled:
+            await asyncio.gather(t, return_exceptions=True)
+
+async def k(t: asyncio.Task):
+    t.cancel()
+    finished = t.done()
+    if not finished:
+        await asyncio.gather(t, return_exceptions=True)
 """,
 }
 

@@ -852,6 +852,8 @@ class CancelSettlement:
         if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
             when_true, when_false = self._edges(test.operand, held, facts)
             return when_false, when_true
+        if isinstance(test, ast.NamedExpr):
+            return self._edges(test.value, held, facts)
         if isinstance(test, ast.BoolOp):
             edges = [self._edges(value, held, facts) for value in test.values]
             if isinstance(test.op, ast.And):
@@ -1008,7 +1010,16 @@ class CancelSettlement:
                     if not block.succs and _reduce(after, settled) is not None:
                         escaped = True
                     continue
+                known = facts
                 facts = _kill_facts(facts, self._bound_names(kind, node))
+                if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+                    # `cancelled = task.cancel()` is only false when the task had finished.
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    results = self._edges(node.value, after, known)
+                    for target in targets:
+                        for outcome, impossible in zip((True, False), results, strict=True):
+                            if impossible and isinstance(target, ast.Name):
+                                facts |= _facts(target, not outcome)
                 test = node.test if isinstance(node, ast.While) else node
                 if kind in {"if_test", "loop_head"} and isinstance(test, ast.expr):
                     closed = self._edges(test, after, facts)
